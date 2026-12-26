@@ -67,6 +67,19 @@ describe("schema validator caching", () => {
             metaSchema.options.validate = originalValidate;
         }
     });
+
+    it("validates an object again after the caller modified it", () => {
+        const meta: Record<string, unknown> = { name: "a", count: 1 };
+        expect(validateSchema(metaSchema, meta).valid).toBe(true);
+        const mirror = new Mirror({ doc, schema: schemaDefinition });
+        mirror.setState({ meta } as never);
+
+        meta.count = "two";
+        expect(validateSchema(metaSchema, meta).valid).toBe(false);
+        expect(() => {
+            mirror.setState({ meta } as never);
+        }).toThrow("count: Value must be a number");
+    });
 });
 
 describe("validateSchema detects violations", () => {

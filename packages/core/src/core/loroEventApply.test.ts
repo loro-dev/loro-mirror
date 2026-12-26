@@ -174,6 +174,64 @@ describe("applyEventBatchToState (inline)", () => {
         }
     });
 
+    describe("a batch with a single list event", () => {
+        const setup = () => {
+            const doc = new LoroDoc();
+            const root = doc.getMap("root");
+            const rows = root.setContainer("rows", new LoroList());
+            rows.push("a");
+            rows.pushContainer(new LoroMap()).set("n", 1);
+            root.setContainer("other", new LoroMap()).set("x", 1);
+            doc.commit();
+            let state = doc.toJSON() as {
+                root: { rows: unknown[]; other: object };
+            };
+            const produce = vi.spyOn(immerInstance, "produce");
+            doc.subscribe((event) => {
+                state = applyEventBatchToState(state, event, {
+                    getContainerById: (id) => doc.getContainerById(id),
+                });
+            });
+            return { doc, root, rows, produce, getState: () => state };
+        };
+
+        it("changes only the list, without drafting", () => {
+            const { doc, rows, produce, getState } = setup();
+            const before = getState();
+            const snapshot = structuredClone(before);
+            rows.insert(1, "b");
+            rows.delete(0, 1);
+            commitAndAssert(doc, getState);
+
+            expect(produce).not.toHaveBeenCalled();
+            expect(before).toEqual(snapshot);
+            expect(getState().root.other).toBe(before.root.other);
+            expect(getState().root.rows[1]).toBe(before.root.rows[1]);
+            produce.mockRestore();
+        });
+
+        it("reads inserted containers with what was written to them", () => {
+            const { doc, rows, produce, getState } = setup();
+            const item = rows.insertContainer(0, new LoroMap());
+            item.set("n", 2);
+            item.setContainer("t", new LoroText()).insert(0, "hi");
+            commitAndAssert(doc, getState);
+
+            expect(getState().root.rows[0]).toEqual({ n: 2, t: "hi" });
+            expect(produce).not.toHaveBeenCalled();
+            produce.mockRestore();
+        });
+
+        it("does not lose other events of the batch", () => {
+            const { doc, root, rows, getState } = setup();
+            rows.push("b");
+            root.set("title", "t");
+            (rows.get(1) as LoroMap).set("n", 5);
+            commitAndAssert(doc, getState);
+            expect(getState().root.rows).toEqual(["a", { n: 5 }, "b"]);
+        });
+    });
+
     it("matches the general path across local and concurrent imported text edits", () => {
         const doc = new LoroDoc();
         doc.setPeerId("1");

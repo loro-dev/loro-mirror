@@ -46,7 +46,7 @@
         "directory": "packages/core"
     },
     "dependencies": {
-        "immer": "^10.0.3"
+        "immer": "^10.0.3 || ^11.0.0"
     },
     "peerDependencies": {
         "loro-crdt": "^1.16.4"

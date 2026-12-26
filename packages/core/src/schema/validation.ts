@@ -1,4 +1,5 @@
 import { CID_KEY } from "../constants.js";
+import { findChangedRange, getItemSet } from "../core/list-pairing.js";
 import { applyEncode, getOwn, getTransform, isObject } from "../core/utils.js";
 import type { BaseSchemaType, LoroTreeSchema, SchemaType } from "./types.js";
 import {
@@ -16,21 +17,6 @@ export type ValidationOptions = { ignoreUnknownProperties?: boolean };
 export const NO_PREVIOUS = Symbol("no previous value");
 
 const VALID: ValidationResult = { valid: true };
-const validatedSchemas = new WeakMap<object, WeakSet<object>>();
-
-function isKnownToBeValid(schema: SchemaType, value: unknown): boolean {
-    return (
-        typeof value === "object" &&
-        value !== null &&
-        !!validatedSchemas.get(value)?.has(schema)
-    );
-}
-
-function rememberAsValid(schema: SchemaType, value: unknown): void {
-    if (typeof value !== "object" || value === null) return;
-    const schemas = validatedSchemas.get(value) ?? new WeakSet<object>();
-    validatedSchemas.set(value, schemas.add(schema));
-}
 
 /**
  * Validate `value`, skipping the parts it shares with `previous`. Those come
@@ -49,13 +35,6 @@ export function validate(
             ? { valid: false, errors: ["Value is required"] }
             : VALID;
     }
-
-    // The result depends on `options`, so bypass the schema-only validation
-    // cache when tolerating unknown properties: a value cached as valid here
-    // must not pass a later strict validation of the same object (and vice
-    // versa).
-    const useCache = !options?.ignoreUnknownProperties;
-    if (useCache && isKnownToBeValid(schema, value)) return VALID;
 
     const errors: string[] = [];
     const check = (
@@ -134,9 +113,14 @@ export function validate(
             ) {
                 const { itemSchema } = schema;
                 const previousOf = matchPreviousItems(previous);
-                value.forEach((item, i) => {
+                const { start, newEnd } = findChangedRange(
+                    Array.isArray(previous) ? previous : [],
+                    value,
+                );
+                for (let i = start; i < newEnd; i++) {
+                    const item: unknown = value[i];
                     check(`Item ${i}`, itemSchema, item, previousOf(item, i));
-                });
+                }
             }
             break;
 
@@ -184,23 +168,19 @@ export function validate(
         }
     }
 
-    if (errors.length > 0) return { valid: false, errors };
-    // With a previous value, parts of this one may not have been checked.
-    if (useCache && previous === NO_PREVIOUS) rememberAsValid(schema, value);
-    return VALID;
+    return errors.length > 0 ? { valid: false, errors } : VALID;
 }
 
 /** Find what a list item was before: itself if it only moved. */
 function matchPreviousItems(previous: unknown) {
     const items: unknown[] = Array.isArray(previous) ? previous : [];
-    let known: Set<unknown> | undefined;
     let byId: Map<unknown, unknown> | undefined;
     return (item: unknown, index: number): unknown => {
         if (items.length === 0) return NO_PREVIOUS;
-        if (index < items.length && items[index] === item) return item;
-        known ??= new Set(items);
-        if (known.has(item)) return item;
         const id = isObject(item) ? item[CID_KEY] : undefined;
+        const atIndex = items[index];
+        if (id && isObject(atIndex) && atIndex[CID_KEY] === id) return atIndex;
+        if (getItemSet(items).has(item)) return item;
         if (id === undefined) return NO_PREVIOUS;
         byId ??= new Map(
             items.map((old) => [isObject(old) ? old[CID_KEY] : undefined, old]),

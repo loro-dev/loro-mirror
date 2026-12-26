@@ -1,6 +1,48 @@
 import { CID_KEY } from "../constants.js";
 
 /**
+ * Where two versions of a list differ: between `start` and `oldEnd` in the old
+ * one, and between `start` and `newEnd` in the new one. The items in front of and
+ * behind that are the same objects.
+ *
+ * List diffs leave those items alone, so they stay in the same containers.
+ * `bindContainerIds` relies on it.
+ */
+export function findChangedRange(
+    oldItems: readonly unknown[],
+    newItems: readonly unknown[],
+): { start: number; oldEnd: number; newEnd: number } {
+    let start = 0;
+    let oldEnd = oldItems.length;
+    let newEnd = newItems.length;
+    while (
+        start < oldEnd &&
+        start < newEnd &&
+        oldItems[start] === newItems[start]
+    ) {
+        start++;
+    }
+    while (
+        oldEnd > start &&
+        newEnd > start &&
+        oldItems[oldEnd - 1] === newItems[newEnd - 1]
+    ) {
+        oldEnd--;
+        newEnd--;
+    }
+    return { start, oldEnd, newEnd };
+}
+
+const setsByList = new WeakMap<readonly unknown[], ReadonlySet<unknown>>();
+
+/** The items of a list that is part of a state, and so never changes. */
+export function getItemSet(list: readonly unknown[]): ReadonlySet<unknown> {
+    let set = setsByList.get(list);
+    if (!set) setsByList.set(list, (set = new Set(list)));
+    return set;
+}
+
+/**
  * Find which old list item each new item continues. Returns, for every new
  * index, the old index or undefined for a new item. An old item is used at most
  * once.
@@ -14,6 +56,18 @@ export function pairListItems(
     newItems: readonly unknown[],
     idSelector: (item: unknown) => string | undefined,
 ): (number | undefined)[] {
+    // Common for a list that was rebuilt from new objects: every item is where
+    // it was. The general way gives the same result, but is slower.
+    const isInPlace = (item: unknown, i: number) => {
+        const cid = cidOf(item);
+        if (cid !== undefined && cid !== cidOf(oldItems[i])) return false;
+        const id = idSelector(item);
+        return id != null && id === idSelector(oldItems[i]);
+    };
+    if (oldItems.length === newItems.length && newItems.every(isInPlace)) {
+        return newItems.map((_, i) => i);
+    }
+
     const pairs = Array.from<number | undefined>({ length: newItems.length });
     const unpairedOld = new Set(oldItems.keys());
 

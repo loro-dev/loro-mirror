@@ -307,144 +307,16 @@ export function restorePrototypes<T>(value: T): T {
     return value;
 }
 
-/**
- * Recursively removes undefined values from an object.
- * This treats undefined values as non-existent fields.
- * Preserves non-enumerable properties like $cid.
- * Returns the original object if no undefined values are found.
- * Protects against prototype pollution by skipping `__proto__`.
- */
-export function stripUndefined<T>(value: T): T {
-    return stripUndefinedInner(value, 0, undefined);
-}
-
-/**
- * Depth at which we start recording the recursion path to detect cycles.
- *
- * This runs over the whole state on every `setState`, and tracking every node costs more
- * than the stripping itself. Mirror state is a tree whose depth follows the schema, so a
- * real state never gets near this; only a cycle recurses without bound. Once the path is
- * being recorded, any cycle revisits one of its own nodes within a single lap, so starting
- * late still terminates.
- */
-const CYCLE_GUARD_DEPTH = 64;
-
-/**
- * Placeholder for a key that must not reach the rebuilt object: an unsafe key, or one whose
- * value is `undefined` and is therefore treated as a non-existent field.
- */
-const DROPPED = Symbol("dropped");
-
-function stripUndefinedInner<T>(
-    value: T,
-    depth: number,
-    path: Set<unknown> | undefined,
-): T {
-    if (value === undefined) {
-        return value;
-    }
-    if (Array.isArray(value)) {
-        // A cycle can only be introduced through `schema.Ignore()` values, which are never
-        // written to Loro. Leave such a subgraph exactly as it is rather than recursing
-        // into it forever.
-        if (depth >= CYCLE_GUARD_DEPTH) {
-            if ((path ??= new Set()).has(value)) return value;
-            path.add(value);
-        }
-        let hasChanges = false;
-        const result = value.map((item) => {
-            const stripped = stripUndefinedInner(item, depth + 1, path);
-            if (stripped !== item) hasChanges = true;
-            return stripped;
-        });
-        path?.delete(value);
-        return hasChanges ? (result as T) : value;
-    }
-    if (isObject(value)) {
-        if (depth >= CYCLE_GUARD_DEPTH) {
-            if ((path ??= new Set()).has(value)) return value;
-            path.add(value);
-        }
-        // Check if any enumerable property is undefined or needs stripping.
-        //
-        // Most objects need neither, so the rebuilt-value bookkeeping stays as cheap as it
-        // can be: a positional array rather than a `Map`, since this walks the whole state
-        // on every `setState`. The values are recorded as they are read instead of being
-        // re-read below, because a `schema.Ignore()` field may hold an arbitrary user
-        // object, and reading an accessor twice would both run its getter twice and store
-        // the second, un-stripped read.
-        const keys = Object.keys(value);
-        const strippedValues: unknown[] = Array.from({ length: keys.length });
-        let changed = false;
-
-        for (let i = 0; i < keys.length; i++) {
-            const key = keys[i];
-            // Skip `__proto__` to prevent prototype pollution. This alone does not force a
-            // rebuild: an object whose only oddity is that key is returned untouched,
-            // as it was before.
-            if (key === PROTO_KEY) {
-                strippedValues[i] = DROPPED;
-                continue;
-            }
-            const val = value[key];
-            if (val === undefined) {
-                strippedValues[i] = DROPPED;
-                changed = true;
-                continue;
-            }
-            const stripped = stripUndefinedInner(val, depth + 1, path);
-            strippedValues[i] = stripped;
-            if (stripped !== val) {
-                changed = true;
-            }
-        }
-        path?.delete(value);
-
-        // If no changes needed, return original object
-        if (!changed) {
-            return value;
-        }
-
-        // Use Object.create(null) to avoid prototype pollution
-        const result = Object.create(null) as Record<string, unknown>;
-        // Copy non-enumerable properties (like $cid) first
-        const allProps = Object.getOwnPropertyNames(value);
-        for (const key of allProps) {
-            if (key === PROTO_KEY) {
-                continue;
-            }
-            const descriptor = Object.getOwnPropertyDescriptor(value, key);
-            if (descriptor && !descriptor.enumerable) {
-                Object.defineProperty(result, key, descriptor);
-            }
-        }
-        // Copy the stripped values using Object.defineProperty to be safe. Walking `keys`
-        // keeps the original `Object.keys` order.
-        for (let i = 0; i < keys.length; i++) {
-            const val = strippedValues[i];
-            if (val === DROPPED) {
-                continue;
-            }
-            Object.defineProperty(result, keys[i], {
-                value: val,
-                writable: true,
-                enumerable: true,
-                configurable: true,
-            });
-        }
-        return result as T;
-    }
-    return value;
-}
-
-/** Copy arrays and plain objects. Everything else, such as a Date, is shared. */
+/** Copy arrays and plain objects, without undefined fields. Everything else, such as a Date, is shared. */
 export function copyPlain(value: unknown): unknown {
     if (Array.isArray(value)) return value.map(copyPlain);
     if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
         return value;
     }
     return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => [key, copyPlain(item)]),
+        Object.entries(value)
+            .filter(([, item]) => item !== undefined)
+            .map(([key, item]) => [key, copyPlain(item)]),
     );
 }
 

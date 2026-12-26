@@ -25,7 +25,7 @@ import {
 import { getMapFieldSchema } from "../schema/resolver.js";
 import { ChangeKinds, type Change } from "./mirror.js";
 import { CID_KEY } from "../constants.js";
-import { pairListItems } from "./list-pairing.js";
+import { findChangedRange, pairListItems } from "./list-pairing.js";
 import { longestIncreasingSubsequence } from "./lis.js";
 import { planTree, type TreeCreateStep, type TreeNodeInput } from "./tree-plan.js";
 import { treeNodeDataId } from "./container-ids.js";
@@ -352,8 +352,8 @@ export function diffTree(
  */
 export function diffMovableList<S extends ArrayLike>(
     doc: LoroDoc,
-    oldState: S,
-    newState: S,
+    oldList: S,
+    newList: S,
     containerId: ContainerID,
     schema:
         | LoroListSchema<SchemaType>
@@ -363,8 +363,12 @@ export function diffMovableList<S extends ArrayLike>(
     inferOptions?: InferContainerOptions,
 ): Change[] {
     const changes: Change[] = [];
-    if (oldState === newState) return changes;
+    if (oldList === newList) return changes;
 
+    // From here on, indexes are relative to the part that changed.
+    const { start, oldEnd, newEnd } = findChangedRange(oldList, newList);
+    const oldState = oldList.slice(start, oldEnd);
+    const newState = newList.slice(start, newEnd);
     const pairs = pairListItems(oldState, newState, idSelector);
     const kept = new Set(pairs);
 
@@ -373,7 +377,7 @@ export function diffMovableList<S extends ArrayLike>(
         if (kept.has(i)) continue;
         changes.push({
             container: containerId,
-            key: i,
+            key: start + i,
             value: undefined,
             kind: "delete",
         });
@@ -421,11 +425,11 @@ export function diffMovableList<S extends ArrayLike>(
 
             changes.push({
                 container: containerId,
-                key: from,
+                key: start + from,
                 value: undefined,
                 kind: "move",
-                fromIndex: from,
-                toIndex: to,
+                fromIndex: start + from,
+                toIndex: start + to,
             });
 
             const [moved] = order.splice(from, 1);
@@ -444,7 +448,7 @@ export function diffMovableList<S extends ArrayLike>(
             tryUpdateToContainer(
                 {
                     container: containerId,
-                    key: newIndex,
+                    key: start + newIndex,
                     value: item,
                     kind: "insert",
                 },
@@ -464,7 +468,7 @@ export function diffMovableList<S extends ArrayLike>(
         if (oldItem === newItem) continue;
         if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
 
-        const currentItem = movableList.get(oldIndex);
+        const currentItem = movableList.get(start + oldIndex);
         if (canContinueIn(currentItem, oldItem, newItem)) {
             const nested = diffContainer(
                 doc,
@@ -480,7 +484,7 @@ export function diffMovableList<S extends ArrayLike>(
                 tryUpdateToContainer(
                     {
                         container: containerId,
-                        key: newIndex,
+                        key: start + newIndex,
                         value: newItem,
                         kind: "set",
                     },
@@ -508,17 +512,20 @@ export function diffMovableList<S extends ArrayLike>(
  */
 export function diffListWithIdSelector<S extends ArrayLike>(
     doc: LoroDoc,
-    oldState: S,
-    newState: S,
+    oldList: S,
+    newList: S,
     containerId: ContainerID,
     schema: LoroListSchema<SchemaType> | undefined,
     idSelector: IdSelector<unknown>,
     inferOptions?: InferContainerOptions,
 ): Change[] {
     const changes: Change[] = [];
-    if (oldState === newState) {
-        return changes;
-    }
+    if (oldList === newList) return changes;
+
+    // From here on, indexes are relative to the part that changed.
+    const { start, oldEnd, newEnd } = findChangedRange(oldList, newList);
+    const oldState = oldList.slice(start, oldEnd);
+    const newState = newList.slice(start, newEnd);
 
     const useContainer = !!(schema?.itemSchema.getContainerType() ?? true);
     // A LoroList cannot move items, so only the longest run of paired items that are
@@ -542,7 +549,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
         if (keptOldIndexes.has(i)) continue;
         changes.push({
             container: containerId,
-            key: i,
+            key: start + i,
             value: undefined,
             kind: "delete",
         });
@@ -556,7 +563,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
             tryUpdateToContainer(
                 {
                     container: containerId,
-                    key: newIndex,
+                    key: start + newIndex,
                     value: item,
                     kind: "insert",
                 },
@@ -575,7 +582,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
         if (oldItem === newItem) continue;
         if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
 
-        const itemOnLoro = list.get(oldIndex);
+        const itemOnLoro = list.get(start + oldIndex);
         if (canContinueIn(itemOnLoro, oldItem, newItem)) {
             changes.push(
                 ...diffContainer(
@@ -590,7 +597,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
         } else {
             changes.push({
                 container: containerId,
-                key: newIndex,
+                key: start + newIndex,
                 value: undefined,
                 kind: "delete",
             });
@@ -598,7 +605,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
                 tryUpdateToContainer(
                     {
                         container: containerId,
-                        key: newIndex,
+                        key: start + newIndex,
                         value: newItem,
                         kind: "insert",
                     },

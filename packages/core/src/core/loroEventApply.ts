@@ -38,6 +38,29 @@ function isJSONArray(v: unknown): v is MirrorState[] {
     return Array.isArray(v);
 }
 
+type ApplyEventOptions = {
+    getContainerById?: (id: ContainerID) => Container | undefined;
+    containerToMirrorState?: (c: Container) => MirrorState;
+    nodeDataWithCid?: (treeId: ContainerID) => boolean;
+    getNodeDataCid?: (
+        treeId: ContainerID,
+        nodeId: TreeID,
+    ) => string | undefined;
+    /**
+     * Get the schema for a field within a container.
+     * For maps, pass the field key. For lists, omit the key to get the item schema.
+     */
+    getSchemaForKey?: (
+        containerId: ContainerID,
+        mapKey?: string,
+    ) => SchemaType | undefined;
+    /** Add what a map in the state has beyond its container. */
+    completeMap?: (
+        containerId: ContainerID,
+        map: Record<string, unknown>,
+    ) => void;
+};
+
 /**
  * Apply a Loro event batch to a JSON-like state object.
  * Returns a new state object (using immer) with deltas applied.
@@ -45,37 +68,14 @@ function isJSONArray(v: unknown): v is MirrorState[] {
 export function applyEventBatchToState<T extends object>(
     currentState: T,
     event: LoroEventBatch,
-    options?:
-        | ((id: ContainerID) => Container | undefined)
-        | {
-              getContainerById?: (id: ContainerID) => Container | undefined;
-              containerToMirrorState?: (c: Container) => MirrorState;
-              nodeDataWithCid?: (treeId: ContainerID) => boolean;
-              getNodeDataCid?: (
-                  treeId: ContainerID,
-                  nodeId: TreeID,
-              ) => string | undefined;
-              /**
-               * Get the schema for a field within a container.
-               * For maps, pass the field key. For lists, omit the key to get the item schema.
-               */
-              getSchemaForKey?: (
-                  containerId: ContainerID,
-                  mapKey?: string,
-              ) => SchemaType | undefined;
-              /** Add what a map in the state has beyond its container. */
-              completeMap?: (
-                  containerId: ContainerID,
-                  map: Record<string, unknown>,
-              ) => void;
-          },
+    options?: ((id: ContainerID) => Container | undefined) | ApplyEventOptions,
 ): T {
-    const textState = applySingleTextEvent(currentState, event);
-    if (textState !== undefined) return textState;
-    const opts =
+    const opts: ApplyEventOptions =
         typeof options === "function"
             ? { getContainerById: options }
             : options || {};
+    const direct = applySingleEvent(currentState, event, opts);
+    if (direct !== undefined) return direct;
     const next = produce<T>((draft) => {
         const ignoreSet = new Set<ContainerID>();
         for (const e of event.events) {
@@ -98,20 +98,72 @@ export function applyEventBatchToState<T extends object>(
     return next;
 }
 
-/** Copy only the ancestors of an existing text leaf, retaining descriptors and
- * untouched branches. Other batches keep the general Immer path below.
+/**
+ * Apply a batch that consists of a single text or list event without Immer, whose
+ * proxies make changes of a long list slow. Containers that the event inserts are
+ * read from the doc, so events below them do not count.
  */
-function applySingleTextEvent<T extends object>(
+function applySingleEvent<T extends object>(
     state: T,
     batch: LoroEventBatch,
+    opts: ApplyEventOptions,
 ): T | undefined {
-    if (batch.events.length !== 1) return undefined;
-    const event = batch.events[0];
-    if (!event || event.diff.type !== "text" || !event.path?.length)
-        return undefined;
+    const [event, ...rest] = batch.events;
+    if (!event?.path?.length) return undefined;
+    const { diff } = event;
+    if (diff.type === "text") {
+        if (rest.length > 0) return undefined;
+        return replaceAtPath(state, event.path, (text) =>
+            typeof text === "string"
+                ? applyTextDelta(text, diff.diff)
+                : undefined,
+        );
+    }
+    if (diff.type !== "list") return undefined;
+    const inserted = new Set<ContainerID>();
+    for (const { insert } of diff.diff) {
+        for (const item of insert ?? []) {
+            if (isContainer(item)) inserted.add(item.id);
+        }
+    }
+    const isAlone = rest.every(({ target }) =>
+        isIgnoredByAncestor(target, inserted, opts.getContainerById),
+    );
+    if (!isAlone) return undefined;
+    return replaceAtPath(state, event.path, (list) => {
+        if (
+            !Array.isArray(list) ||
+            Object.getPrototypeOf(list) !== Array.prototype
+        )
+            return undefined;
+        const next = copyDenseArray(list) as MirrorState[] | undefined;
+        if (next) {
+            applyListDelta(
+                next,
+                diff.diff,
+                event.target,
+                inserted,
+                opts.containerToMirrorState,
+                opts.getSchemaForKey,
+            );
+        }
+        return next;
+    });
+}
+
+/**
+ * Replace an existing value, copying only its ancestors. Property descriptors and
+ * untouched branches are retained. Returns undefined if `update` does, or if
+ * something on the path is unusual, which is left to Immer.
+ */
+function replaceAtPath<T extends object>(
+    state: T,
+    path: (string | number)[],
+    update: (value: unknown) => unknown,
+): T | undefined {
     const parents: { node: object; key: string | number }[] = [];
     let node: unknown = state;
-    for (const key of event.path) {
+    for (const key of path) {
         if (node === null || typeof node !== "object") return undefined;
         if (Array.isArray(node)) {
             if (
@@ -139,8 +191,8 @@ function applySingleTextEvent<T extends object>(
         parents.push({ node, key });
         node = descriptor.value;
     }
-    if (typeof node !== "string") return undefined;
-    let next: unknown = applyTextDelta(node, event.diff.diff);
+    let next = update(node);
+    if (next === undefined) return undefined;
     if (next === node) return state;
     for (let i = parents.length - 1; i >= 0; i--) {
         const { node: parent, key } = parents[i];
@@ -161,10 +213,21 @@ function applySingleTextEvent<T extends object>(
     return next as T;
 }
 
+/**
+ * Arrays made by `copyDenseArray`. They are ordinary, and as part of a state they
+ * do not change, so the slow check of every item is needed only once.
+ */
+const ordinaryArrays = new WeakSet<readonly unknown[]>();
+
 /** Avoid defineProperties for ordinary dense arrays, without invoking getters,
  * iterators or slice's species constructor. Unusual descriptors use the old copy.
  */
 function copyDenseArray(parent: unknown[]): unknown[] | undefined {
+    if (ordinaryArrays.has(parent)) {
+        const copy = parent.slice();
+        ordinaryArrays.add(copy);
+        return copy;
+    }
     if (
         Reflect.ownKeys(parent).length !== parent.length + 1 ||
         !Object.getOwnPropertyDescriptor(parent, "length")?.writable
@@ -185,6 +248,7 @@ function copyDenseArray(parent: unknown[]): unknown[] | undefined {
             return undefined;
         copy[i] = descriptor.value;
     }
+    ordinaryArrays.add(copy);
     return copy;
 }
 

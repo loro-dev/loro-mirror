@@ -13,6 +13,7 @@ import {
 import { CID_KEY } from "../constants.js";
 import { isLoroTreeSchema, type SchemaType } from "../schema/index.js";
 import { getChildSchema } from "../schema/resolver.js";
+import { findChangedRange, getItemSet } from "./list-pairing.js";
 import { getMissingFields } from "./missing-fields.js";
 import { childrenOf, matchTreeNodes, type TreeNodeInput } from "./tree-plan.js";
 import {
@@ -27,7 +28,8 @@ import {
  * Return `next`, a state whose values the doc already contains, with the
  * `$cid` of every map and the id of every tree node set to what they are in the
  * doc. `previous` is the state before the change, whose ids must be right. Fields
- * that maps in `next` lack get their defaults, as when reading the doc.
+ * that maps in `next` lack get their defaults, as when reading the doc, and those
+ * that are undefined are removed.
  *
  * The caller of `setState` decides where objects come from: an object may be
  * new, frozen, used twice, or come from elsewhere in the state and carry the id
@@ -75,29 +77,41 @@ export function bindContainerIds<T>(
         }
     }
 
-    /** `old` may only be passed if it is the value of the same container. */
+    /**
+     * Returns `value` itself if nothing about it has to change, else a copy
+     * without `$cid`. `old` may only be passed if it is the value of the same
+     * container.
+     */
     function bindFields(
         value: Record<string, unknown>,
         old: Record<string, unknown> | undefined,
         schema: SchemaType | undefined,
         getChild: (key: string) => unknown,
     ): Record<string, unknown> {
-        const changed = new Map<string, unknown>();
+        let result: Record<string, unknown> | undefined;
         for (const key of Object.keys(value)) {
             const child = value[key];
+            if (child === undefined) {
+                delete (result ??= copyWithoutCid(value))[key];
+                continue;
+            }
             if (!child || typeof child !== "object") continue;
             if (old && child === getOwn(old, key)) continue;
             const childSchema = getChildSchema(schema, key);
             if (childSchema?.type === "ignore") continue;
-            const container = getChild(key);
-            if (!isContainer(container)) continue;
-            const bound = bind(container, child, getOwn(old, key), childSchema);
-            if (bound !== child) changed.set(key, bound);
+            let bound: unknown;
+            if (Array.isArray(child) && !child.some(isBindable)) {
+                // Nothing in it has an id, so do not look for its container.
+                bound = [...(child as unknown[])];
+            } else {
+                const container = getChild(key);
+                if (!isContainer(container)) continue;
+                bound = bind(container, child, getOwn(old, key), childSchema);
+            }
+            if (bound === child) continue;
+            (result ??= copyWithoutCid(value))[key] = bound;
         }
-        if (changed.size === 0) return value;
-        const result = copyWithoutCid(value);
-        for (const [key, child] of changed) result[key] = child;
-        return result;
+        return result ?? value;
     }
 
     function bindMap(
@@ -117,7 +131,8 @@ export function bindContainerIds<T>(
         });
         const missing = getMissingFields(bound, schema);
         if (bound[CID_KEY] === id && !missing) return bound;
-        const result = { ...copyWithoutCid(bound), ...missing };
+        const result = bound === value ? copyWithoutCid(value) : bound;
+        if (missing) Object.assign(result, missing);
         defineCidProperty(result, id);
         return result;
     }
@@ -132,7 +147,8 @@ export function bindContainerIds<T>(
         const itemSchema = getChildSchema(schema);
         const result: unknown[] = [...value];
         if (itemSchema?.type === "ignore") return result;
-        const [start, end] = findChangedRange(value, old);
+        const oldItems: unknown[] = Array.isArray(old) ? old : [];
+        const { start, newEnd: end } = findChangedRange(oldItems, value);
         if (!value.slice(start, end).some(isBindable)) return result;
 
         // Reading all ids at once is much faster than one by one, but still
@@ -144,7 +160,7 @@ export function bindContainerIds<T>(
             const item = list.get(i);
             return isContainer(item) ? item.id : undefined;
         };
-        const known = new Set(Array.isArray(old) ? old : []);
+        const known = getItemSet(oldItems);
         for (let i = start; i < end; i++) {
             const item: unknown = value[i];
             if (!isBindable(item)) continue;
@@ -236,42 +252,6 @@ export function bindContainerIds<T>(
         if (!isLoroTreeSchema(schema)) return copyPlain(data ?? {});
         return bindMap(treeNodeDataId(id), data ?? {}, old, schema.nodeSchema);
     }
-}
-
-/**
- * The part of a list, from start to end, that may be in other containers than
- * before. Items that stay in front of or behind all changes keep theirs: list
- * diffs only delete and insert between them. The exception is an item behind the
- * changes that is also used within them, as either use may get its container.
- */
-function findChangedRange(
-    items: readonly unknown[],
-    old: unknown,
-): [start: number, end: number] {
-    if (!Array.isArray(old)) return [0, items.length];
-    let start = 0;
-    let end = items.length;
-    let oldEnd = old.length;
-    while (start < end && start < oldEnd && items[start] === old[start]) {
-        start++;
-    }
-    while (
-        end > start &&
-        oldEnd > start &&
-        items[end - 1] === old[oldEnd - 1]
-    ) {
-        end--;
-        oldEnd--;
-    }
-    if (start === end) return [start, end];
-    const changed = new Set<unknown>();
-    for (let i = start; i < end; i++) changed.add(cidOf(items[i]));
-    changed.delete(undefined);
-    if (changed.size === 0) return [start, end];
-    for (let i = end; i < items.length; i++) {
-        if (changed.has(cidOf(items[i]))) return [start, items.length];
-    }
-    return [start, end];
 }
 
 function isBindable(item: unknown): boolean {

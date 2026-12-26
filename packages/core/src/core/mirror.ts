@@ -71,7 +71,6 @@ import {
     hasTransform,
     isReservedKey,
     restorePrototypes,
-    stripUndefined,
     applyDecode,
     applyEncode,
     decodeNestedJsonValues,
@@ -81,6 +80,7 @@ import {
 } from "./utils.js";
 import { diffContainer, diffTree } from "./diff.js";
 import { bindContainerIds } from "./container-ids.js";
+import { findChangedRange, getItemSet } from "./list-pairing.js";
 import { getFieldDefault, getMissingFields } from "./missing-fields.js";
 import { CID_KEY } from "../constants.js";
 
@@ -524,7 +524,8 @@ function assertStorable(
     if (Array.isArray(value)) {
         const before: unknown[] = Array.isArray(old) ? old : [];
         const itemSchema = getChildSchema(schema);
-        for (let i = 0; i < value.length; i++) {
+        const { start, newEnd } = findChangedRange(before, value);
+        for (let i = start; i < newEnd; i++) {
             const item: unknown = value[i];
             const at = [...path, String(i)];
             if (item === undefined && itemSchema?.type !== "ignore") {
@@ -532,9 +533,9 @@ function assertStorable(
                     `Cannot store undefined in a list (at "${at.join(".")}"). Use null or remove the item.`,
                 );
             }
-            if (item !== before[i]) {
-                assertStorable(item, before[i], itemSchema, at);
-            }
+            // Most items of a reordered list only moved.
+            if (isObject(item) && getItemSet(before).has(item)) continue;
+            assertStorable(item, before[i], itemSchema, at);
         }
         return;
     }
@@ -2542,13 +2543,11 @@ export class Mirror<S extends SchemaType> {
                 // Then the commit says all there is to know.
                 if (isMemoryUnchanged) return undefined;
 
-                const bound = stripUndefined(
-                    bindContainerIds(
-                        this.doc,
-                        this.state,
-                        newState,
-                        this.schema,
-                    ),
+                const bound = bindContainerIds(
+                    this.doc,
+                    this.state,
+                    newState,
+                    this.schema,
                 );
                 if (!manager) return bound;
                 // `bound` contains ephemeral values, so only take the values

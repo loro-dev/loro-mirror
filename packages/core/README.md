@@ -363,10 +363,12 @@ For more React patterns (selectors, actions, provider), see `packages/react/READ
 ### Streaming text implementation note
 
 Single-event updates to an existing string leaf copy only its ancestor path,
-preserving `$cid`, old snapshots and unchanged branch identities. Missing baselines,
+preserving `$cid`, old snapshots and unchanged branch identities. A batch with a
+single list event takes the same path. Missing baselines,
 accessor/non-plain paths (including array subclasses), tree paths and structural/multi-event batches retain the
 general Immer path. Ordinary dense arrays copy validated data values directly;
 holes, extra keys, accessors or unusual descriptors retain descriptor copying.
+The check of an array happens once; copies of it are known to be ordinary.
 No getters, iterators or species constructors run during this copy. It remains
 O(ancestor width), not windowed reading; storage and public APIs do not change.
 

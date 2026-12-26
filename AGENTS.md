@@ -79,7 +79,12 @@ without committing, and from inside listeners. When changing it or `Mirror`:
 - An `edit` that throws must leave no operations behind: `write` undoes them.
 - Do not set `$cid` or tree node ids while writing. `bindContainerIds`
   (`container-ids.ts`) sets them once, from the doc, after everything is written.
-  Its shortcut for unchanged list ends relies on how list diffs work.
+  Like the list diffs and validation, it skips the unchanged ends of a list
+  (`findChangedRange`), so diffs must keep those items in their containers.
+- Do not remember that an object was valid: callers can modify it afterwards.
+  Only objects of the state may be cached by identity (`getItemSet`).
+- A batch with a single text or list event is applied without Immer
+  (`applySingleEvent`); it must give the same result as the general path.
 - Structural tree changes come from `planTree` (`tree-plan.ts`), which simulates
   every step. Matching of nodes by id must stay shared via `matchTreeNodes`.
 - `DocReplicaHost.onChange` runs mid-operation and must not call user code.
