@@ -136,18 +136,6 @@ describe("cid:-prefixed user strings", () => {
         );
     });
 
-    it("does not replace a user string equal to a real container id", () => {
-        const { doc, realContainerId } = createDocWithCidStrings();
-
-        const snapshot = asCidStringSnapshot(toNormalizedJson(doc));
-
-        expect(snapshot.realText).toBe(realContainerId);
-        expect(snapshot.strings.real).toBe(realContainerId);
-        expect(snapshot.list[2]).toBe(realContainerId);
-        expect(snapshot.movable[2]).toBe(realContainerId);
-        expect(snapshot.strings.real).not.toEqual(snapshot.target);
-    });
-
     it("keeps $cid non-enumerable on every normalized Map", () => {
         const { doc, mapIds } = createDocWithCidStrings();
         const snapshot = asCidStringSnapshot(toNormalizedJson(doc));

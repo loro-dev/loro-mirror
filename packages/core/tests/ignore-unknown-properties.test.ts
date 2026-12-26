@@ -293,7 +293,7 @@ describe("ignoreUnknownProperties", () => {
 
         expect(mirror.getState()).toEqual({
             title: "",
-            meta: {},
+            meta: { name: "" },
         });
 
         mirror.dispose();

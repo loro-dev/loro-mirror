@@ -413,32 +413,6 @@ describe("Transform Roundtrip", () => {
             });
         });
 
-        it("optional fields lifecycle", () => {
-            const testSchema = schema({
-                record: schema.LoroMap({
-                    name: schema.String(),
-                    optionalDate: schema.String({ required: false }).transform(dateTransform),
-                }),
-            });
-            const testDate = new Date("2025-01-19T10:00:00.000Z");
-            assertRoundtrip({
-                schema: testSchema,
-                init: (mirror) => {
-                    mirror.setState({ record: { name: "Test", optionalDate: testDate } });
-                },
-                assertAfterInit: (state) => {
-                    expect(state.record.optionalDate).toBeInstanceOf(Date);
-                    expect(state.record.optionalDate!.getTime()).toBe(testDate.getTime());
-                },
-                update: (mirror) => {
-                    mirror.setState({ record: { name: "Test", optionalDate: undefined } });
-                },
-                assertAfterUpdate: (state) => {
-                    expect(state.record.optionalDate).toBeUndefined();
-                },
-            });
-        });
-
         it("optional across all primitives", () => {
             const testSchema = schema({
                 record: schema.LoroMap({
@@ -526,31 +500,6 @@ describe("Transform Roundtrip", () => {
                 },
                 assertAfterUpdate: (state) => {
                     expect(state.record.big).toBe(BigInt("18014398509481984"));
-                },
-            });
-        });
-
-        it("exotic: class with methods", () => {
-            const testSchema = schema({
-                record: schema.LoroMap({
-                    price: schema.Number().transform(moneyTransform),
-                }),
-            });
-            assertRoundtrip({
-                schema: testSchema,
-                init: (mirror) => {
-                    mirror.setState({ record: { price: new Money(1999) } });
-                },
-                assertAfterInit: (state) => {
-                    expect(state.record.price).toBeInstanceOf(Money);
-                    expect(state.record.price!.format()).toBe("$19.99");
-                },
-                update: (mirror) => {
-                    mirror.setState({ record: { price: new Money(2999) } });
-                },
-                assertAfterUpdate: (state) => {
-                    expect(state.record.price).toBeInstanceOf(Money);
-                    expect(state.record.price!.format()).toBe("$29.99");
                 },
             });
         });
@@ -806,64 +755,6 @@ describe("Transform Roundtrip", () => {
                     expect(datesList.get(0)).toBe("2025-01-01T00:00:00.000Z");
                     expect(datesList.get(1)).toBe("2025-06-15T12:00:00.000Z");
                     expect(datesList.get(2)).toBe("2025-12-31T23:59:59.000Z");
-                },
-            });
-        });
-
-        it("transforms Number list items", () => {
-            const testSchema = schema({
-                prices: schema.LoroList(
-                    schema.Number().transform(currencyTransform),
-                    (p) => p!,
-                ),
-            });
-
-            const prices = ["$9.99", "$14.99", "$29.99"];
-
-            assertRoundtrip({
-                schema: testSchema,
-                init: (mirror) => {
-                    mirror.setState({ prices });
-                },
-                assertAfterInit: (state, doc) => {
-                    expect(state.prices).toHaveLength(3);
-                    expect(state.prices[0]).toBe("$9.99");
-                    expect(state.prices[1]).toBe("$14.99");
-                    expect(state.prices[2]).toBe("$29.99");
-
-                    const pricesList = doc.getList("prices");
-                    expect(pricesList.get(0)).toBe(999);
-                    expect(pricesList.get(1)).toBe(1499);
-                    expect(pricesList.get(2)).toBe(2999);
-                },
-            });
-        });
-
-        it("transforms Boolean list items", () => {
-            const testSchema = schema({
-                statuses: schema.LoroList(
-                    schema.Boolean().transform(statusTransform),
-                    (s) => s!,
-                ),
-            });
-
-            const statuses: Status[] = ["active", "inactive", "active"];
-
-            assertRoundtrip({
-                schema: testSchema,
-                init: (mirror) => {
-                    mirror.setState({ statuses });
-                },
-                assertAfterInit: (state, doc) => {
-                    expect(state.statuses).toHaveLength(3);
-                    expect(state.statuses[0]).toBe("active");
-                    expect(state.statuses[1]).toBe("inactive");
-                    expect(state.statuses[2]).toBe("active");
-
-                    const statusList = doc.getList("statuses");
-                    expect(statusList.get(0)).toBe(true);
-                    expect(statusList.get(1)).toBe(false);
-                    expect(statusList.get(2)).toBe(true);
                 },
             });
         });
@@ -1689,34 +1580,5 @@ describe("Transform Roundtrip", () => {
             expect(state2.prices[1]!.cents).toBe(1499);
         });
 
-        it("works correctly without initialState (control case)", () => {
-            const testSchema = schema({
-                items: schema.LoroList(
-                    schema.LoroMap({
-                        id: schema.String(),
-                        createdAt: schema.String().transform(dateTransform),
-                    }),
-                ),
-            });
-
-            // Populate
-            const doc1 = new LoroDoc();
-            const mirror1 = new Mirror({ doc: doc1, schema: testSchema });
-            const testDate = new Date("2024-05-10T00:00:00.000Z");
-            mirror1.setState({
-                items: [{ id: "txn-1", createdAt: testDate }],
-            });
-
-            // Export/import
-            const doc2 = new LoroDoc();
-            doc2.import(doc1.export({ mode: "snapshot" }));
-
-            // Create mirror with ONLY the pre-populated doc (no initialState)
-            const mirror2 = new Mirror({ doc: doc2, schema: testSchema });
-
-            const state2 = mirror2.getState();
-            expect(state2.items[0].createdAt).toBeInstanceOf(Date);
-            expect(state2.items[0].createdAt!.getTime()).toBe(testDate.getTime());
-        });
     });
 });

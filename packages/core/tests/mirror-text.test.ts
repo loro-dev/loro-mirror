@@ -2,7 +2,7 @@ import { Mirror } from "../src/core/mirror.js";
 import { LoroDoc, LoroText } from "loro-crdt";
 import { schema } from "../src/schema/index.js";
 import { describe, expect, it } from "vitest";
-import { valueIsContainer, valueIsContainerOfType } from "../src/core/utils.js";
+import { isContainerOfType } from "./helpers.js";
 
 // Utility function to wait for sync to complete (three microtasks for better reliability)
 const waitForSync = async () => {
@@ -34,14 +34,14 @@ describe("Text Container Behave correctly", () => {
 
         // Text should be a LoroText Container
         expect(
-            valueIsContainerOfType(serialized.text, ":Text"),
+            isContainerOfType(serialized.text, ":Text"),
             "text field should be a LoroText Container",
         ).toBeTruthy();
 
         serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.text, ":Text"),
+            isContainerOfType(serialized.text, ":Text"),
             "text field should be a LoroText Container -- set from mirror",
         ).toBeTruthy();
 
@@ -65,7 +65,7 @@ describe("Text Container Behave correctly", () => {
         serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.text, ":Text"),
+            isContainerOfType(serialized.text, ":Text"),
             "text field should be a LoroText Container -- set from loro",
         ).toBeTruthy();
     });
@@ -93,12 +93,12 @@ describe("Text Container Behave correctly", () => {
         let serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.map, ":Map"),
+            isContainerOfType(serialized.map, ":Map"),
             "map field should be a LoroMap Container",
         );
 
         expect(
-            valueIsContainerOfType(serialized.map.text, ":Text"),
+            isContainerOfType(serialized.map.text, ":Text"),
             "text field should be a LoroText Container",
         );
 
@@ -107,12 +107,12 @@ describe("Text Container Behave correctly", () => {
         serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.map, ":Map"),
+            isContainerOfType(serialized.map, ":Map"),
             "map field should be a LoroMap Container -- set from mirror",
         ).toBeTruthy();
 
         expect(
-            valueIsContainerOfType(serialized.map.value.text, ":Text"),
+            isContainerOfType(serialized.map.value.text, ":Text"),
             "text field should be a LoroText Container -- set from mirror",
         ).toBeTruthy();
 
@@ -138,8 +138,7 @@ describe("Text Container Behave correctly", () => {
         serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainer(serialized.map) &&
-                valueIsContainerOfType(serialized.map, ":Map"),
+            isContainerOfType(serialized.map, ":Map"),
             "map field should be a LoroMap Container -- set from loro",
         );
     });
@@ -163,12 +162,12 @@ describe("Text Container Behave correctly", () => {
         let serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.list, ":List"),
+            isContainerOfType(serialized.list, ":List"),
             "list field should be a LoroList Container",
         ).toBeTruthy();
 
         expect(
-            valueIsContainerOfType(serialized.list.value[0], ":Text"),
+            isContainerOfType(serialized.list.value[0], ":Text"),
             "text field should be a LoroText Container",
         ).toBeTruthy();
 

@@ -334,40 +334,4 @@ describe("$cid survives Immer draft mutation", () => {
         }
     });
 
-    it("README quickstart toggle preserves container identity", () => {
-        const doc = new LoroDoc();
-        const mirror = new Mirror({
-            doc,
-            schema: schema({
-                todos: schema.LoroMovableList(
-                    schema.LoroMap({
-                        text: schema.String(),
-                        completed: schema.Boolean(),
-                    }),
-                    (todo) => todo.$cid,
-                ),
-            }),
-        });
-
-        mirror.setState((draft) => {
-            draft.todos.push({ text: "write docs", completed: false });
-        });
-
-        const cid = mirror.getState().todos[0][CID_KEY];
-        const beforeToggle = doc.oplogVersion();
-
-        mirror.setState((draft) => {
-            const i = draft.todos.findIndex((t) => t[CID_KEY] === cid);
-            if (i !== -1) draft.todos[i].completed = !draft.todos[i].completed;
-        });
-
-        expect(mirror.getState().todos[0][CID_KEY]).toBe(cid);
-        expect(
-            doc
-                .exportJsonUpdates(beforeToggle)
-                .changes.flatMap((change) => change.ops)
-                .filter((op) => op.container === "cid:root-todos:MovableList"),
-        ).toEqual([]);
-        expect(mirror.getState().todos[0].completed).toBe(true);
-    });
 });

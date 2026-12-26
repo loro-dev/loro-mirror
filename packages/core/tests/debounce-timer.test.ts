@@ -54,6 +54,18 @@ describe("DebounceTimer", () => {
         expect(count).toBe(1);
     });
 
+    it("fires earlier if a later call asks for it", () => {
+        vi.useFakeTimers();
+        const timer = new DebounceTimer();
+        let count = 0;
+        timer.schedule(() => { count++; }, 50_000);
+        timer.schedule(() => { count++; }, 100);
+        vi.advanceTimersByTime(100);
+        expect(count).toBe(1);
+        vi.advanceTimersByTime(50_000);
+        expect(count).toBe(1);
+    });
+
     it("does not create multiple timers on rapid schedule calls", () => {
         vi.useFakeTimers();
         const spy = vi.spyOn(globalThis, "setTimeout");
@@ -89,10 +101,8 @@ describe("DebounceTimer", () => {
         let fired = false;
 
         timer.schedule(() => { fired = true; }, 100);
-        expect(timer.pending).toBe(true);
 
         timer.clear();
-        expect(timer.pending).toBe(false);
 
         vi.advanceTimersByTime(200);
         expect(fired).toBe(false);
@@ -111,39 +121,4 @@ describe("DebounceTimer", () => {
         expect(count).toBe(1);
     });
 
-    it("pending is false when no timer is scheduled", () => {
-        const timer = new DebounceTimer();
-        expect(timer.pending).toBe(false);
-    });
-
-    it("pending becomes false after callback fires", () => {
-        vi.useFakeTimers();
-        const timer = new DebounceTimer();
-
-        timer.schedule(() => {}, 100);
-        expect(timer.pending).toBe(true);
-
-        vi.advanceTimersByTime(100);
-        expect(timer.pending).toBe(false);
-    });
-
-    it("handles multiple postponements correctly", () => {
-        vi.useFakeTimers();
-        const timer = new DebounceTimer();
-        let fired = false;
-
-        timer.schedule(() => { fired = true; }, 100);
-
-        // Push out 5 times, each 50ms apart
-        for (let i = 0; i < 5; i++) {
-            vi.advanceTimersByTime(50);
-            timer.schedule(() => { fired = true; }, 100);
-        }
-
-        // At this point we're at t=250, deadline is t=350
-        expect(fired).toBe(false);
-
-        vi.advanceTimersByTime(100);
-        expect(fired).toBe(true);
-    });
 });

@@ -7,6 +7,7 @@
  * whether the deadline has been reached:
  *   - If not, it re-schedules itself for the remaining time.
  *   - If so, it executes the callback.
+ * Only a deadline before the one that the timer waits for needs a new timer.
  *
  * This means at most one `setTimeout` is live at any time, and
  * high-frequency `schedule()` calls only update a numeric field.
@@ -14,12 +15,10 @@
 export class DebounceTimer {
     private timer?: ReturnType<typeof setTimeout>;
     private callback?: () => void;
-    private debounceUntil: number = 0;
-    private defaultMs: number;
+    private debounceUntil = 0;
+    private firesAt = 0;
 
-    constructor(defaultMs: number = 50_000) {
-        this.defaultMs = defaultMs;
-    }
+    constructor(private readonly defaultMs = 50_000) {}
 
     /**
      * Schedule (or postpone) the callback.
@@ -30,10 +29,8 @@ export class DebounceTimer {
         this.debounceUntil = Date.now() + delay;
         this.callback = callback;
 
-        if (this.timer == null) {
-            this.timer = setTimeout(() => {
-                this.onFired();
-            }, delay);
+        if (this.timer == null || this.debounceUntil < this.firesAt) {
+            this.start(delay);
         }
     }
 
@@ -47,22 +44,19 @@ export class DebounceTimer {
         this.debounceUntil = 0;
     }
 
-    /** Whether a timer is currently scheduled. */
-    get pending(): boolean {
-        return this.timer != null;
-    }
-
-    private onFired(): void {
-        this.timer = undefined;
-        const remaining = this.debounceUntil - Date.now();
-        if (remaining > 0) {
-            this.timer = setTimeout(() => {
-                this.onFired();
-            }, remaining);
-        } else {
-            const cb = this.callback;
+    private start(delay: number): void {
+        clearTimeout(this.timer);
+        this.firesAt = Date.now() + delay;
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            const remaining = this.debounceUntil - Date.now();
+            if (remaining > 0) {
+                this.start(remaining);
+                return;
+            }
+            const { callback } = this;
             this.callback = undefined;
-            cb?.();
-        }
+            callback?.();
+        }, delay);
     }
 }

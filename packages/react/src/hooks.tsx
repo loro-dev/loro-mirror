@@ -7,16 +7,15 @@ import React, {
     useCallback,
     useContext,
     useEffect,
+    useReducer,
     useRef,
-    useState,
 } from "react";
-import {
-    InferType,
-    InferInputType,
-    SchemaType,
-    Mirror,
+import { InferType, InferInputType, SchemaType, Mirror } from "loro-mirror";
+import type {
+    InferContainerOptions,
+    RootInitialValue,
+    SetStateOptions,
 } from "loro-mirror";
-import type { RootInitialValue } from "loro-mirror";
 import type { LoroDoc, EphemeralStore } from "loro-crdt";
 // (No external state helper needed; Mirror handles Immer internally)
 
@@ -51,6 +50,19 @@ export interface UseLoroStoreOptions<S extends SchemaType> {
     validateUpdates?: boolean;
 
     /**
+     * Tolerate doc properties that the schema does not declare, for example
+     * those written by peers with a newer schema
+     * @default false
+     */
+    ignoreUnknownProperties?: boolean;
+
+    /**
+     * How to create containers for values that the schema does not describe,
+     * and whether Map children are mergeable by default
+     */
+    inferOptions?: InferContainerOptions;
+
+    /**
      * Debug mode - logs operations
      * @default false
      */
@@ -69,8 +81,38 @@ export interface UseLoroStoreOptions<S extends SchemaType> {
     ephemeralStore?: EphemeralStore;
 }
 
+type SetState<S extends SchemaType> = {
+    (
+        updater: (state: Readonly<InferInputType<S>>) => InferInputType<S>,
+        options?: SetStateOptions,
+    ): void;
+    (updater: (state: InferType<S>) => void, options?: SetStateOptions): void;
+    (updater: Partial<InferInputType<S>>, options?: SetStateOptions): void;
+};
+
+function useSetState<S extends SchemaType>(mirror: Mirror<S>): SetState<S> {
+    return useCallback(
+        (updater: unknown, options?: SetStateOptions) => {
+            mirror.setState(updater as never, options);
+        },
+        [mirror],
+    ) as unknown as SetState<S>;
+}
+
+function useFinalizeEphemeral<S extends SchemaType>(mirror: Mirror<S>) {
+    return useCallback(() => {
+        mirror.finalizeEphemeralPatches();
+    }, [mirror]);
+}
+
+const identity = <T,>(value: T): T => value;
+
 /**
  * Hook to create and use a Loro Mirror store
+ *
+ * The store belongs to `doc`: pass the same doc on every render, and expect the
+ * other options to be read only when a store is created. After unmounting, the
+ * store commits pending ephemeral values and stops following the doc.
  *
  * @example
  * ```tsx
@@ -97,73 +139,51 @@ export interface UseLoroStoreOptions<S extends SchemaType> {
 export function useLoroStore<S extends SchemaType>(
     options: UseLoroStoreOptions<S>,
 ) {
-    // Create a stable reference to the store
-    const storeRef = useRef<{ mirror: Mirror<S>; doc: LoroDoc } | null>(null);
+    const [, rerender] = useReducer((count: number) => count + 1, 0);
+    const storeRef = useRef<{
+        mirror: Mirror<S>;
+        doc: LoroDoc;
+        disposal?: ReturnType<typeof setTimeout>;
+        isDisposed?: boolean;
+    } | null>(null);
+    if (storeRef.current?.doc !== options.doc) {
+        storeRef.current = { mirror: new Mirror(options), doc: options.doc };
+    }
+    const store = storeRef.current;
+    const { mirror } = store;
 
-    // Initialize the store and get initial state
-    const getMirror = useCallback((): Mirror<S> => {
-        let store = storeRef.current;
-        if (!store || store.doc !== options.doc) {
-            store = { mirror: new Mirror(options), doc: options.doc };
-            storeRef.current = store;
-        }
-        return store.mirror;
-    }, [
-        options.doc,
-        options.debug,
-        options.initialState,
-        options.schema,
-        options.validateUpdates,
-        options.ephemeralStore,
-    ]);
-
-    // Get the current state
-    const [state, setLocalState] = useState<InferType<S>>(() => {
-        return getMirror().getState();
-    });
-
-    // Subscribe to state changes
     useEffect(() => {
-        const store = getMirror();
-
-        // Update local state when the store changes
-        const unsubscribe = store.subscribe((newState: InferType<S>) => {
-            setLocalState(newState);
-        });
-
-        setLocalState(getMirror().getState());
-        return unsubscribe;
-    }, [getMirror]);
-
-    // Create a stable setState function
-    type SetStateFn = {
-        (
-            updater: (state: Readonly<InferInputType<S>>) => InferInputType<S>,
-        ): void;
-        (updater: (state: InferType<S>) => void): void;
-        (updater: Partial<InferInputType<S>>): void;
-    };
-    const setState: SetStateFn = useCallback(
-        (updater: unknown) => {
-            getMirror().setState(updater as never);
-        },
-        [getMirror],
-    ) as unknown as SetStateFn;
-
-    const finalizeEphemeralPatches = useCallback(() => {
-        getMirror().finalizeEphemeralPatches();
-    }, [getMirror]);
+        clearTimeout(store.disposal);
+        if (store.isDisposed) {
+            // Shown again after having been hidden for a while.
+            storeRef.current = null;
+            rerender();
+            return undefined;
+        }
+        return () => {
+            // StrictMode runs the effect again right after this.
+            store.disposal = setTimeout(() => {
+                store.isDisposed = true;
+                store.mirror.finalizeEphemeralPatches();
+                store.mirror.dispose();
+            }, 0);
+        };
+    }, [store]);
 
     return {
-        state,
-        setState,
-        finalizeEphemeralPatches,
-        store: getMirror(),
+        state: useLoroValue<S, InferType<S>>(mirror, identity),
+        setState: useSetState(mirror),
+        finalizeEphemeralPatches: useFinalizeEphemeral(mirror),
+        store: mirror,
     };
 }
 
 /**
  * Hook to subscribe to a specific value from a Loro Mirror store
+ *
+ * Renders again when the selected value is no longer the same object. A selector
+ * may be an inline function and may return a new value every time, such as with
+ * `filter`; then every state change renders again.
  *
  * @example
  * ```tsx
@@ -185,19 +205,34 @@ export function useLoroValue<S extends SchemaType, R>(
     store: Mirror<S>,
     selector: (state: InferType<S>) => R,
 ): R {
-    // Get the initial value
-    const [value, setValue] = useState<R>(() => selector(store.getState()));
+    const [, rerender] = useReducer((count: number) => count + 1, 0);
+    const state = store.getState();
+    const committed = useRef<{
+        store: Mirror<S>;
+        selector: (state: InferType<S>) => R;
+        state: InferType<S>;
+        value: R;
+    } | null>(null);
+    const last = committed.current;
+    const value =
+        last?.state === state && last.selector === selector
+            ? last.value
+            : selector(state);
 
-    // Subscribe to changes
+    // Render again if the store does not have what is shown any more.
+    const check = useCallback(() => {
+        const shown = committed.current;
+        const next = store.getState();
+        if (!shown || shown.store !== store || shown.state === next) return;
+        if (!Object.is(shown.selector(next), shown.value)) rerender();
+    }, [store]);
     useEffect(() => {
-        setValue(selector(store.getState()));
-        const unsubscribe = store.subscribe((state: InferType<S>) => {
-            const newValue = selector(state);
-            setValue(newValue);
-        });
-
-        return unsubscribe;
-    }, [store, selector]);
+        committed.current = { store, selector, state, value };
+        // The store may have changed since rendering, while `check` still compared with
+        // the previous selector, or there was no subscription yet.
+        check();
+    });
+    useEffect(() => store.subscribe(check), [store, check]);
 
     return value;
 }
@@ -304,20 +339,9 @@ export function createLoroContext<S extends SchemaType>(schema: S) {
     // Create a provider component
     function LoroProvider({
         children,
-        doc,
-        initialState,
-        validateUpdates,
-        debug,
-        ephemeralStore,
+        ...options
     }: PropsWithChildren<Omit<UseLoroStoreOptions<S>, "schema">>) {
-        const { store } = useLoroStore({
-            doc,
-            schema,
-            initialState,
-            validateUpdates,
-            debug,
-            ephemeralStore,
-        });
+        const { store } = useLoroStore({ ...options, schema });
 
         return (
             <LoroContext.Provider value={store}>
@@ -340,34 +364,8 @@ export function createLoroContext<S extends SchemaType>(schema: S) {
     // Hook to access the full state
     function useLoroState() {
         const store = useLoroContext();
-        const [state, setState] = useState(store.getState());
-
-        useEffect(() => {
-            setState(store.getState());
-            const unsubscribe = store.subscribe((newState: InferType<S>) => {
-                setState(newState);
-            });
-
-            return unsubscribe;
-        }, [store]);
-
-        type UpdateStateFn = {
-            (
-                updater: (
-                    state: Readonly<InferInputType<S>>,
-                ) => InferInputType<S>,
-            ): void;
-            (updater: (state: InferType<S>) => void): void;
-            (updater: Partial<InferInputType<S>>): void;
-        };
-        const updateState: UpdateStateFn = useCallback(
-            (updater: unknown) => {
-                store.setState(updater as never);
-            },
-            [store],
-        ) as unknown as UpdateStateFn;
-
-        return [state, updateState] as const;
+        const state = useLoroValue<S, InferType<S>>(store, identity);
+        return [state, useSetState(store)] as const;
     }
 
     // Hook to select a specific value from the state
@@ -387,10 +385,7 @@ export function createLoroContext<S extends SchemaType>(schema: S) {
 
     // Hook to finalize ephemeral patches from context
     function useLoroFinalizeEphemeral(): () => void {
-        const store = useLoroContext();
-        return useCallback(() => {
-            store.finalizeEphemeralPatches();
-        }, [store]);
+        return useFinalizeEphemeral(useLoroContext());
     }
 
     return {

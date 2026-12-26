@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { LoroDoc, LoroList, LoroMap } from "loro-crdt";
 import { Mirror } from "../src/core/mirror.js";
 import { schema } from "../src/schema/index.js";
-import { valueIsContainer, valueIsContainerOfType } from "../src/core/utils.js";
+import { isContainerOfType } from "./helpers.js";
 
 const waitForSync = async () => {
     await Promise.resolve();
@@ -30,11 +30,11 @@ describe("schema.Any", () => {
             unknown
         >;
         const map = serialized["map"];
-        expect(valueIsContainerOfType(map, ":Map")).toBeTruthy();
+        expect(isContainerOfType(map, ":Map")).toBeTruthy();
 
         const inner = (map as { value: Record<string, unknown> }).value;
         const a = inner["a"];
-        expect(valueIsContainerOfType(a, ":Text")).toBeTruthy();
+        expect(isContainerOfType(a, ":Text")).toBeTruthy();
         expect((a as { value: string }).value).toBe("Hello");
 
         const state = mirror.getState() as unknown as Record<string, unknown>;
@@ -65,7 +65,6 @@ describe("schema.Any", () => {
         >;
         const map = serialized["map"] as { value: Record<string, unknown> };
         const a = map.value["a"];
-        expect(valueIsContainer(a)).toBeFalsy();
         expect(a).toBe("Hello");
     });
 
@@ -86,8 +85,8 @@ describe("schema.Any", () => {
             unknown
         >;
         const list = serialized["list"] as { value: unknown[] };
-        expect(valueIsContainerOfType(list, ":List")).toBeTruthy();
-        expect(valueIsContainerOfType(list.value[0], ":Text")).toBeTruthy();
+        expect(isContainerOfType(list, ":List")).toBeTruthy();
+        expect(isContainerOfType(list.value[0], ":Text")).toBeTruthy();
     });
 
     it("propagates Any preference to inferred subtree", async () => {
@@ -110,11 +109,11 @@ describe("schema.Any", () => {
         >;
         const rootMap = serialized["map"] as { value: Record<string, unknown> };
         const a = rootMap.value["a"];
-        expect(valueIsContainerOfType(a, ":Map")).toBeTruthy();
+        expect(isContainerOfType(a, ":Map")).toBeTruthy();
 
         const aValue = (a as { value: Record<string, unknown> }).value;
         const b = aValue["b"];
-        expect(valueIsContainerOfType(b, ":Text")).toBeTruthy();
+        expect(isContainerOfType(b, ":Text")).toBeTruthy();
 
         mirror.setState({
             map: { a: { b: "Hello2" } },
@@ -125,7 +124,7 @@ describe("schema.Any", () => {
         const rootMap2 = serialized["map"] as { value: Record<string, unknown> };
         const a2 = rootMap2.value["a"] as { value: Record<string, unknown> };
         const b2 = a2.value["b"];
-        expect(valueIsContainerOfType(b2, ":Text")).toBeTruthy();
+        expect(isContainerOfType(b2, ":Text")).toBeTruthy();
         expect((b2 as { value: string }).value).toBe("Hello2");
     });
 
@@ -178,17 +177,17 @@ describe("schema.Any", () => {
                 value: Record<string, unknown>;
             };
             const a = rootMap.value["a"];
-            expect(valueIsContainerOfType(a, ":Map")).toBeTruthy();
+            expect(isContainerOfType(a, ":Map")).toBeTruthy();
 
             const aValue = (a as { value: Record<string, unknown> }).value;
             const b = aValue["b"];
-            expect(valueIsContainerOfType(b, ":List")).toBeTruthy();
+            expect(isContainerOfType(b, ":List")).toBeTruthy();
 
             const bValue = (b as { value: unknown[] }).value;
             const item0 = bValue[0];
-            expect(valueIsContainerOfType(item0, ":Map")).toBeTruthy();
+            expect(isContainerOfType(item0, ":Map")).toBeTruthy();
             expect(
-                valueIsContainerOfType(
+                isContainerOfType(
                     (item0 as { value: Record<string, unknown> }).value["c"],
                     ":Text",
                 ),

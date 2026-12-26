@@ -63,6 +63,13 @@ function expectBoth(
     mirror.checkStateConsistency();
 }
 
+const broken = schema.Number().transform({
+    decode: (n: number) => n,
+    encode: () => {
+        throw new Error("write failed");
+    },
+});
+
 describe("external doc operations around setState", () => {
     it("bases the updater, and later edits, on pending external operations", () => {
         const { doc, mirror, items } = setup();
@@ -79,42 +86,6 @@ describe("external doc operations around setState", () => {
             if (index >= 0) s.items.splice(index, 1);
         });
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-    });
-
-    it("recovers when a write fails after reaching the doc in part", () => {
-        const doc = createDoc();
-        const mirror = new Mirror({
-            doc,
-            schema: schema({
-                items: schema.LoroList(schema.String()),
-                rows: schema.LoroList(
-                    schema.LoroMap({
-                        x: schema.Number().transform({
-                            decode: (n: number) => n,
-                            encode: () => {
-                                throw new Error("write failed");
-                            },
-                        }),
-                    }),
-                ),
-            }),
-        });
-        expect(() => {
-            mirror.setState((s) => {
-                s.items.push("c");
-                s.rows.push({ x: 1 });
-            });
-        }).toThrow("write failed");
-        expect(doc.toJSON()).toMatchObject({
-            items: ["a", "b", "c"],
-            rows: [{}],
-        });
-        mirror.setState((s) => {
-            s.items.splice(s.items.indexOf("b"), 1);
-            s.rows.pop();
-        });
-        expect(doc.toJSON()).toMatchObject({ items: ["a", "c"], rows: [] });
-        expect(mirror.getState()).toEqual({ items: ["a", "c"], rows: [] });
     });
 
     it("announces external operations before and separately from its own", () => {
@@ -576,6 +547,31 @@ describe("random interleavings", () => {
             );
             mirror.dispose();
         }
+    });
+
+    it("writes nothing if a transform throws, so that no container is replaced", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                items: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+                rows: schema.LoroList(schema.LoroMap({ x: broken })),
+                tree: schema.LoroTree(schema.LoroMap({ x: broken })),
+            }),
+        });
+        mirror.setState((s) => {
+            s.items.push({ x: 1 });
+        });
+        const before = mirror.getState();
+        const ops = doc.opCount();
+        const node = { id: "", data: { x: 1 }, children: [] };
+        for (const failing of [{ rows: [{ x: 1 }] }, { tree: [node] }]) {
+            expect(() => {
+                mirror.setState({ items: [], ...failing } as never);
+            }).toThrow("write failed");
+        }
+        expect(doc.opCount()).toBe(ops);
+        expect(mirror.getState()).toBe(before);
     });
 });
 

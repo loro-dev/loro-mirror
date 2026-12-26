@@ -355,9 +355,26 @@ export type InferSchemaType<T extends Record<string, SchemaType>> = {
     [K in keyof T]: InferType<T[K]>;
 };
 
+/** Fields of a map that `setState` accepts: those that are not required can be left out. */
+type InputFields<M extends Record<string, SchemaType>> =
+    OptionalFieldKeys<M> extends never
+        ? { [K in keyof M]: InferInputType<M[K]> }
+        : {
+              [K in Exclude<keyof M, OptionalFieldKeys<M>>]: InferInputType<
+                  M[K]
+              >;
+          } & {
+              [K in OptionalFieldKeys<M>]?: InferInputType<M[K]>;
+          };
+
+type OptionalFieldKeys<M extends Record<string, SchemaType>> = {
+    [K in keyof M]: IsSchemaRequired<M[K]> extends false ? K : never;
+}[keyof M];
+
 /**
  * Infer the input (write) type for setState updates.
- * Identical to InferType<S> except that for any LoroMap shape, the `$cid` field is optional.
+ * Identical to InferType<S> except that for any LoroMap shape, `$cid` and the
+ * fields with `required: false` are optional.
  */
 export type InferInputType<S extends SchemaType> = S extends {
     transform: TransformDefinition<infer _C, infer D>;
@@ -384,7 +401,7 @@ export type InferInputType<S extends SchemaType> = S extends {
                                   })
                                 | undefined
                           :
-                                | (({ [K in keyof M]: InferInputType<M[K]> } & {
+                                | ((InputFields<M> & {
                                       [K in Exclude<
                                           string,
                                           keyof M
@@ -393,7 +410,7 @@ export type InferInputType<S extends SchemaType> = S extends {
                                 | undefined
                       : S extends LoroMapSchema<infer M>
                         ?
-                              | ({ [K in keyof M]: InferInputType<M[K]> } & {
+                              | (InputFields<M> & {
                                     $cid?: string;
                                 })
                               | undefined
@@ -419,14 +436,14 @@ export type InferInputType<S extends SchemaType> = S extends {
                         ? { [key: string]: InferInputType<C> } & {
                               $cid?: string;
                           }
-                        : ({ [K in keyof M]: InferInputType<M[K]> } & {
+                        : (InputFields<M> & {
                               [K in Exclude<
                                   string,
                                   keyof M
                               >]: InferInputType<C>;
                           }) & { $cid?: string }
                     : S extends LoroMapSchema<infer M>
-                      ? { [K in keyof M]: InferInputType<M[K]> } & {
+                      ? InputFields<M> & {
                             $cid?: string;
                         }
                       : S extends LoroListSchema<infer I>
@@ -462,7 +479,7 @@ export type InferTreeNodeTypeWithCid<M extends Record<string, SchemaType>> = {
  */
 export type InferInputTreeNodeType<M extends Record<string, SchemaType>> = {
     id: string;
-    data: { [K in keyof M]: InferInputType<M[K]> } & { $cid?: string };
+    data: InputFields<M> & { $cid?: string };
     children: Array<InferInputTreeNodeType<M>>;
 };
 

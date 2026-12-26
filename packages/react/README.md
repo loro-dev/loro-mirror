@@ -150,11 +150,18 @@ const { state, setState, finalizeEphemeralPatches, store } = useLoroStore({
   schema,
   initialState,
   validateUpdates,
+  ignoreUnknownProperties,
+  inferOptions,
+  ephemeralStore,
   debug,
 });
 ```
 
+The store belongs to `doc`. Create the doc once, for example with `useMemo`; the other options are only read when a store is created. After unmounting, the store commits pending ephemeral values and stops following the doc.
+
 Notes on updates:
+
+- Both setters accept the same second argument as `mirror.setState`, such as `{ tags, finalizeTimeout }`.
 
 - `setState` from `useLoroStore` and the setter from `useLoroState` run synchronously; subsequent code can read the updated state immediately.
 - `useLoroCallback` and `useLoroAction` return synchronous functions that call `setState` under the hood.
@@ -166,6 +173,8 @@ Subscribes to a specific value from a Loro Mirror store.
 ```tsx
 const todos = useLoroValue(store, (state) => state.todos);
 ```
+
+The selector may be an inline function. If it returns a new object every time, such as `state.todos.filter(...)`, every state change renders again.
 
 ### `useLoroCallback`
 

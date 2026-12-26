@@ -15,34 +15,14 @@ import {
     RootSchemaType,
     SchemaType,
 } from "./types.js";
+import { applyDecode, copyPlain, getTransform } from "../core/utils.js";
+import { schemaContains } from "./resolver.js";
 import {
-    isObject,
-    getTransform,
-    applyEncode,
-    applyDecode,
-} from "../core/utils.js";
-
-const schemaValidationCache = new WeakMap<object, WeakSet<object>>();
-
-function isCacheableValue(value: unknown): value is object {
-    return typeof value === "object" && value !== null;
-}
-
-function isSchemaValidated(schema: SchemaType, value: unknown): boolean {
-    if (!isCacheableValue(value)) return false;
-    const cache = schemaValidationCache.get(value);
-    return cache?.has(schema) ?? false;
-}
-
-function markSchemaValidated(schema: SchemaType, value: unknown): void {
-    if (!isCacheableValue(value)) return;
-    let cache = schemaValidationCache.get(value);
-    if (!cache) {
-        cache = new WeakSet<object>();
-        schemaValidationCache.set(value, cache);
-    }
-    cache.add(schema);
-}
+    NO_PREVIOUS,
+    validate,
+    type ValidationOptions,
+    type ValidationResult,
+} from "./validation.js";
 
 /**
  * Type guard for LoroMapSchema
@@ -87,34 +67,10 @@ export function isRootSchemaType<T extends Record<string, RootFieldSchemaType>>(
  * Whether a schema subtree contains any `Ignore` field. Recursive schemas are
  * tolerated (each schema object is visited once).
  */
-export function schemaContainsIgnoreField(schema: SchemaType | undefined): boolean {
-    const visited = new Set<SchemaType>();
-    const walk = (s: SchemaType | undefined): boolean => {
-        if (!s || visited.has(s)) return false;
-        visited.add(s);
-        if (s.type === "ignore") return true;
-        switch (s.type) {
-            case "schema":
-            case "loro-map": {
-                const record = s as {
-                    definition: Record<string, SchemaType>;
-                    catchallType?: SchemaType;
-                };
-                return (
-                    Object.values(record.definition).some(walk) ||
-                    walk(record.catchallType)
-                );
-            }
-            case "loro-list":
-            case "loro-movable-list":
-                return walk(s.itemSchema);
-            case "loro-tree":
-                return walk(s.nodeSchema);
-            default:
-                return false;
-        }
-    };
-    return walk(schema);
+export function schemaContainsIgnoreField(
+    schema: SchemaType | undefined,
+): boolean {
+    return schemaContains(schema, ({ type }) => type === "ignore");
 }
 
 /**
@@ -169,298 +125,9 @@ export function isContainerSchema(
 export function validateSchema<S extends SchemaType>(
     schema: S,
     value: unknown,
-    options?: { ignoreUnknownProperties?: boolean },
-): { valid: boolean; errors?: string[] } {
-    const errors: string[] = [];
-    const actualType = (schema as BaseSchemaType).type;
-
-    // Check if value is required
-    if (schema.options.required && (value === undefined || value === null)) {
-        errors.push("Value is required");
-        return { valid: false, errors };
-    }
-
-    // If value is undefined or null and not required, it's valid
-    if (value === undefined || value === null) {
-        return { valid: true };
-    }
-
-    // The result depends on `options`, so bypass the schema-only validation
-    // cache when tolerating unknown properties: a value cached as valid here
-    // must not pass a later strict validation of the same object (and vice
-    // versa).
-    const useCache = !options?.ignoreUnknownProperties;
-    if (useCache && isSchemaValidated(schema, value)) {
-        return { valid: true };
-    }
-
-    // Validate based on schema type
-    switch (actualType) {
-        case "any": {
-            // Accept JSON-like values (primitives, arrays, and plain objects)
-            if (
-                typeof value !== "string" &&
-                typeof value !== "number" &&
-                typeof value !== "boolean" &&
-                value !== null &&
-                value !== undefined &&
-                !Array.isArray(value) &&
-                !isObject(value)
-            ) {
-                errors.push("Value must be JSON-like");
-            }
-            break;
-        }
-
-        case "string":
-        case "number":
-        case "boolean":
-            validateTransformablePrimitive(
-                schema,
-                value,
-                actualType,
-                errors,
-            );
-            break;
-
-        case "ignore":
-            // Ignored fields are always valid
-            break;
-
-        case "loro-text":
-            if (typeof value !== "string") {
-                errors.push("Content must be a string");
-            }
-            break;
-
-        case "loro-map":
-            if (!isObject(value)) {
-                errors.push("Value must be an object");
-            } else {
-                if (isLoroMapSchema(schema)) {
-                    // Validate each property in the map
-                    for (const key in schema.definition) {
-                        if (
-                            Object.prototype.hasOwnProperty.call(
-                                schema.definition,
-                                key,
-                            )
-                        ) {
-                            const propSchema = schema.definition[key];
-                            const propValue = value[key];
-
-                            const result = validateSchema(
-                                propSchema,
-                                propValue,
-                            );
-                            if (!result.valid && result.errors) {
-                                // Prepend property name to each error
-                                const prefixedErrors = result.errors.map(
-                                    (err) => `${key}: ${err}`,
-                                );
-                                errors.push(...prefixedErrors);
-                            }
-                        }
-                    }
-                }
-            }
-            break;
-        case "loro-movable-list":
-        case "loro-list":
-            if (!Array.isArray(value)) {
-                errors.push("Value must be an array");
-            } else if (
-                isLoroListSchema(schema) ||
-                isLoroMovableListSchema(schema)
-            ) {
-                const itemSchema = schema.itemSchema;
-                value.forEach((item, index) => {
-                    const result = validateSchema(itemSchema, item);
-                    if (!result.valid && result.errors) {
-                        // Prepend array index to each error
-                        const prefixedErrors = result.errors.map(
-                            (err) => `Item ${index}: ${err}`,
-                        );
-                        errors.push(...prefixedErrors);
-                    }
-                });
-            }
-            break;
-
-        case "loro-tree": {
-            if (!Array.isArray(value)) {
-                errors.push("Value must be an array of tree nodes");
-                break;
-            }
-
-            if (!isLoroTreeSchema(schema)) {
-                errors.push("Invalid tree schema");
-                break;
-            }
-
-            // Validate nodes recursively
-            const validateNode = (node: unknown, path: string) => {
-                if (!isObject(node)) {
-                    errors.push(`${path}: Node must be an object`);
-                    return;
-                }
-                const n = node;
-                if (n.id != null && typeof n.id !== "string") {
-                    errors.push(`${path}: id must be a string if provided`);
-                }
-
-                //TODO: validate valid TreeID
-                // Validate data against nodeSchema
-                const dataResult = validateSchema(schema.nodeSchema, n.data);
-                if (!dataResult.valid && dataResult.errors) {
-                    errors.push(
-                        ...dataResult.errors.map((e) => `${path}.data: ${e}`),
-                    );
-                }
-                // Children
-                if (!Array.isArray(n.children)) {
-                    errors.push(`${path}: children must be an array`);
-                } else {
-                    n.children.forEach((child, idx) => {
-                        validateNode(child, `${path}.children[${idx}]`);
-                    });
-                }
-            };
-
-            value.forEach((node, i) => {
-                validateNode(node, `node[${i}]`);
-            });
-            break;
-        }
-
-        case "schema":
-            if (!isObject(value)) {
-                errors.push("Value must be an object");
-            } else if (isRootSchemaType(schema)) {
-                if (!isObject(value)) {
-                    errors.push("Value must be an object");
-                } else {
-                    // Validate each property in the schema
-                    for (const key in schema.definition) {
-                        if (
-                            Object.prototype.hasOwnProperty.call(
-                                schema.definition,
-                                key,
-                            )
-                        ) {
-                            const propSchema = schema.definition[key];
-                            const propValue = value[key];
-
-                            const result = validateSchema(
-                                propSchema,
-                                propValue,
-                            );
-                            if (!result.valid && result.errors) {
-                                // Prepend property name to each error
-                                const prefixedErrors = result.errors.map(
-                                    (err) => `${key}: ${err}`,
-                                );
-                                errors.push(...prefixedErrors);
-                            }
-                        }
-                    }
-                    for (const key in value) {
-                        if (
-                            !Object.prototype.hasOwnProperty.call(
-                                schema.definition,
-                                key,
-                            )
-                        ) {
-                            if (options?.ignoreUnknownProperties) continue;
-                            errors.push(`Unknown property: ${key}`);
-                        }
-                    }
-                }
-            } else {
-                errors.push(`Should be a schema, but got ${actualType}`);
-            }
-            break;
-
-        default:
-            errors.push(
-                `Unknown schema type: ${actualType}`
-            );
-    }
-
-    // Run custom validation if provided
-    if (
-        schema.options.validate &&
-        typeof schema.options.validate === "function"
-    ) {
-        try {
-            const customValidation = schema.options.validate(value);
-            if (customValidation !== true) {
-                const errorMessage =
-                    typeof customValidation === "string"
-                        ? customValidation
-                        : "Value failed custom validation";
-                errors.push(errorMessage);
-            }
-        } catch (error) {
-            errors.push(`Validation error: ${String(error)}`);
-        }
-    }
-
-    if (errors.length === 0) {
-        if (useCache) markSchemaValidated(schema, value);
-        return { valid: true };
-    }
-
-    return { valid: false, errors };
-}
-
-function validateTransformablePrimitive<S extends SchemaType>(
-    schema: S,
-    value: {},
-    expectedType: "string" | "number" | "boolean",
-    errors: string[],
-) {
-    const transform = getTransform(schema);
-
-    if (transform) {
-        // Call transform's validate if present
-        if (transform.validate) {
-            try {
-                // Value is known to be non-null/undefined at this point
-                const result = transform.validate(value);
-                if (result !== true) {
-                    errors.push(
-                        typeof result === "string"
-                            ? result
-                            : "Transform validation failed",
-                    );
-                }
-            } catch (error) {
-                errors.push(`Transform validation error: ${String(error)}`);
-            }
-        }
-
-        // Optionally check encoded type
-        if (transform.validateEncodedType) {
-            try {
-                const encoded = applyEncode(schema, value);
-                if (typeof encoded !== expectedType) {
-                    errors.push(
-                        `Transform encode must return a ${expectedType}, got ${typeof encoded}`,
-                    );
-                }
-            } catch (error) {
-                errors.push(
-                    `Transform encode validation error: ${String(error)}`,
-                );
-            }
-        }
-    } else {
-        // No transform - check value is the expected primitive type
-        if (typeof value !== expectedType) {
-            errors.push(`Value must be a ${expectedType}`);
-        }
-    }
+    options?: ValidationOptions,
+): ValidationResult {
+    return validate(schema, value, NO_PREVIOUS, options);
 }
 
 /**
@@ -472,12 +139,22 @@ export function getDefaultValue<S extends SchemaType>(
 ): InferType<S> | undefined {
     // If a default value is provided in options, use it
     if ("defaultValue" in schema.options) {
-        const defaultValue = schema.options.defaultValue;
-        return defaultValue as InferType<S>;
+        const { defaultValue } = schema.options;
+        // A copy, since the caller may modify the result. Ignore values may be
+        // anything, including cyclic, and are never modified.
+        return (
+            (schema as BaseSchemaType).type === "ignore"
+                ? defaultValue
+                : copyPlain(defaultValue)
+        ) as InferType<S>;
     }
 
     // Otherwise, create a default based on the schema type
     const schemaType = (schema as BaseSchemaType).type;
+
+    if (schemaType !== "schema" && schema.options.required === false) {
+        return undefined;
+    }
 
     switch (schemaType) {
         case "any": {
@@ -486,9 +163,6 @@ export function getDefaultValue<S extends SchemaType>(
         }
 
         case "string": {
-            if (schema.options.required === false) {
-                return undefined;
-            }
             if (getTransform(schema)) {
                 return undefined;
             }
@@ -496,9 +170,6 @@ export function getDefaultValue<S extends SchemaType>(
         }
 
         case "number": {
-            if (schema.options.required === false) {
-                return undefined;
-            }
             if (getTransform(schema)) {
                 return undefined;
             }
@@ -506,9 +177,6 @@ export function getDefaultValue<S extends SchemaType>(
         }
 
         case "boolean": {
-            if (schema.options.required === false) {
-                return undefined;
-            }
             if (getTransform(schema)) {
                 return undefined;
             }
@@ -516,9 +184,7 @@ export function getDefaultValue<S extends SchemaType>(
         }
 
         case "loro-text": {
-            const value = schema.options.required ? "" : undefined;
-            if (value === undefined) return undefined;
-            return value as InferType<S>;
+            return "" as InferType<S>;
         }
 
         case "loro-map": {
@@ -543,12 +209,9 @@ export function getDefaultValue<S extends SchemaType>(
         }
 
         case "loro-list":
+        case "loro-movable-list":
+        case "loro-tree":
             return [] as InferType<S>;
-        case "loro-tree": {
-            const value = schema.options.required ? [] : undefined;
-            if (value === undefined) return undefined;
-            return value as InferType<S>;
-        }
 
         case "schema": {
             if (isRootSchemaType(schema)) {
