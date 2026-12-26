@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isContainer, LoroDoc, LoroList, LoroMap } from "loro-crdt";
+import {
+    isContainer,
+    LoroDoc,
+    LoroList,
+    LoroMap,
+    UndoManager,
+} from "loro-crdt";
 import { Mirror, schema } from "../src/index.js";
 
 const waitForSync = async () => {
@@ -565,4 +571,160 @@ describe("mergeable map child containers", () => {
         expect(note.id).toContain("root-");
         expect(mirror.getState().records.note.title).toBe("new");
     });
+
+    it.each(["LoroList", "LoroMovableList"] as const)(
+        "creates a %s whose items are identified by $cid",
+        (kind) => {
+            const doc = new LoroDoc();
+            const mirror = new Mirror({
+                doc,
+                schema: schema({
+                    root: schema.LoroMap(
+                        {
+                            items: schema[kind](
+                                schema.LoroMap({ text: schema.String() }),
+                                (item) => item.$cid,
+                            ),
+                        },
+                        { mergeableMapChildContainers: true },
+                    ),
+                }),
+                checkStateConsistency: true,
+            });
+
+            // New items have no $cid yet.
+            mirror.setState({
+                root: { items: [{ text: "a" }, { text: "b" }] },
+            });
+
+            expect(doc.toJSON()).toEqual({
+                root: { items: [{ text: "a" }, { text: "b" }] },
+            });
+        },
+    );
+
+    it("recreates a deleted list with repeated primitive items", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                root: schema.LoroMap(
+                    {
+                        tags: schema.LoroList(schema.String(), (tag) => tag, {
+                            required: false,
+                        }),
+                    },
+                    { mergeableMapChildContainers: true },
+                ),
+            }),
+        });
+        mirror.setState({ root: { tags: ["a"] } });
+        mirror.setState((s) => {
+            s.root.tags = undefined;
+        });
+
+        mirror.setState((s) => {
+            s.root.tags = ["a", "a"];
+        });
+
+        expect(doc.toJSON()).toEqual({
+            root: { tags: ["a", "a"] },
+        });
+    });
+
+    it("restores deleted lists and text exactly once on undo", () => {
+        const doc = new LoroDoc();
+        const undo = new UndoManager(doc, { mergeInterval: 0 });
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                records: schema.LoroMapRecord(
+                    schema.LoroMap(
+                        {
+                            tags: schema.LoroList(schema.String()),
+                            note: schema.LoroText(),
+                        },
+                        { mergeableMapChildContainers: true },
+                    ),
+                    { mergeableMapChildContainers: true },
+                ),
+            }),
+        });
+        const records = { x: { tags: ["a"], note: "hi" } };
+        mirror.setState({ records });
+        mirror.setState((s) => {
+            delete s.records.x;
+        });
+
+        undo.undo();
+
+        expect(doc.toJSON()).toEqual({ records });
+        expect(mirror.getState()).toEqual({ records });
+    });
+
+    /**
+     * Two peers start from nothing, each write one of these lists concurrently,
+     * merge, and then one of them writes another. All combinations.
+     */
+    it.each(["LoroList", "LoroMovableList"] as const)(
+        "%s: writes after any concurrent creation reach both peers",
+        (kind) => {
+            const testSchema = schema({
+                root: schema.LoroMap(
+                    {
+                        items: schema[kind](
+                            schema.LoroMap({ id: schema.String() }),
+                            (item) => item.id,
+                            { required: false },
+                        ),
+                    },
+                    { mergeableMapChildContainers: true },
+                ),
+            });
+            const createPeer = (peerId: `${number}`) => {
+                const doc = new LoroDoc();
+                doc.setPeerId(peerId);
+                const mirror = new Mirror({ doc, schema: testSchema });
+                const write = (ids: string[] | undefined) => {
+                    mirror.setState({
+                        root: { items: ids?.map((id) => ({ id })) },
+                    });
+                };
+                return { doc, mirror, write };
+            };
+            const lists = [undefined, [], ["a"], ["b"], ["a", "b"], ["b", "a"]];
+            const failures: string[] = [];
+            for (const first of lists) {
+                for (const second of lists) {
+                    for (const next of lists) {
+                        const a = createPeer("1");
+                        const b = createPeer("2");
+                        a.write(first);
+                        b.write(second);
+                        syncDocs(a.doc, b.doc);
+                        a.write(next);
+                        syncDocs(a.doc, b.doc);
+
+                        const want = JSON.stringify(
+                            next ? { items: next.map((id) => ({ id })) } : {},
+                        );
+                        const got = {
+                            stateA: a.mirror.getState().root,
+                            docA: a.doc.toJSON().root,
+                            stateB: b.mirror.getState().root,
+                            docB: b.doc.toJSON().root,
+                        };
+                        for (const [where, value] of Object.entries(got)) {
+                            const actual = JSON.stringify(value);
+                            if (actual === want) continue;
+                            failures.push(
+                                `${JSON.stringify([first, second, next])} ${where}: ${actual}`,
+                            );
+                        }
+                    }
+                }
+            }
+            expect(failures).toEqual([]);
+        },
+    );
 });

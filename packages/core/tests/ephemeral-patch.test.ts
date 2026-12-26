@@ -93,12 +93,8 @@ function createSimpleSetup() {
     });
 
     // Push initial state to LoroDoc so Map keys exist
-    mirror.setState((s) => {
-        s.canvas.x = 0;
-        s.canvas.y = 0;
-        s.canvas.width = 100;
-        s.canvas.height = 100;
-    });
+    // (a draft would not record x and y, which equal the defaults in the state)
+    mirror.setState({ canvas: { x: 0, y: 0, width: 100, height: 100 } });
 
     return { doc, eph, mirror };
 }
@@ -942,10 +938,7 @@ describe("Debounce behavior", () => {
             },
         });
 
-        mirror.setState((s) => {
-            s.canvas.x = 0;
-            s.canvas.y = 0;
-        });
+        mirror.setState({ canvas: { x: 0, y: 0 } });
 
         mirror.setState(
             (s) => { s.canvas.x = 42; },
@@ -2050,5 +2043,111 @@ describe("Regression: schema.Ignore() fields preserved with ephemeralStore", () 
         // Finalize
         mirror.finalizeEphemeralPatches();
         expect((mirror.getState() as Record<string, unknown>).cache).toBe("important");
+    });
+});
+
+describe("ephemeral values that a doc write replaces", () => {
+    const recordSchema = schema({
+        shapes: schema.LoroMapRecord(schema.Any()),
+        slots: schema.LoroMapRecord(
+            schema.LoroMap({ x: schema.Number() }),
+            { mergeableMapChildContainers: true },
+        ),
+    });
+
+    function setup() {
+        const doc = new LoroDoc();
+        const eph = new EphemeralStore();
+        const mirror = new Mirror({
+            doc,
+            schema: recordSchema,
+            ephemeralStore: eph,
+        });
+        mirror.setState({ shapes: { x: 0, y: 0 }, slots: { a: { x: 0 } } });
+        // Ephemeral from here on: existing keys with primitive values.
+        mirror.setState((s) => {
+            s.shapes.x = 5;
+            s.shapes.y = 5;
+            s.slots.a.x = 5;
+        });
+        expect(doc.toJSON()).toEqual({
+            shapes: { x: 0, y: 0 },
+            slots: { a: { x: 0 } },
+        });
+        const finalize = () => {
+            mirror.finalizeEphemeralPatches();
+            mirror.dispose();
+            return doc.toJSON() as unknown;
+        };
+        return { doc, eph, mirror, finalize };
+    }
+
+    it("does not bring back a deleted key", () => {
+        const { mirror, finalize } = setup();
+        mirror.setState((s) => {
+            delete s.shapes.x;
+        });
+        expect(mirror.getState().shapes).toEqual({ y: 5 });
+        expect(finalize()).toMatchObject({ shapes: { y: 5 } });
+        expect(mirror.getState().shapes).toEqual({ y: 5 });
+    });
+
+    it("does not cover the value of a key that is set again", () => {
+        const { doc, eph, mirror, finalize } = setup();
+        mirror.setState((s) => {
+            delete s.shapes.x;
+        });
+        mirror.setState((s) => {
+            s.shapes.x = 1;
+        });
+        expect(mirror.getState().shapes).toEqual({ x: 1, y: 5 });
+        expect(eph.get(doc.getMap("shapes").id)).toEqual({ y: 5 });
+        expect(finalize()).toMatchObject({ shapes: { x: 1, y: 5 } });
+    });
+
+    it("does not cover a container that takes the key", () => {
+        const { mirror, finalize } = setup();
+        mirror.setState((s) => {
+            s.shapes.x = { nested: true };
+        });
+        expect(mirror.getState().shapes).toEqual({
+            x: { nested: true },
+            y: 5,
+        });
+        expect(finalize()).toMatchObject({
+            shapes: { x: { nested: true }, y: 5 },
+        });
+    });
+
+    it("does not cover a mergeable map that is created again", () => {
+        const { mirror, finalize } = setup();
+        mirror.setState((s) => {
+            delete s.slots.a;
+        });
+        mirror.setState((s) => {
+            s.slots.a = { x: 1 } as never;
+        });
+        expect(mirror.getState().slots).toEqual({ a: { x: 1 } });
+        expect(finalize()).toMatchObject({ slots: { a: { x: 1 } } });
+    });
+
+    it("does not cover a mergeable map that a peer deleted before", () => {
+        const { doc, mirror, finalize } = setup();
+        doc.getMap("slots").delete("a");
+        doc.commit();
+        mirror.setState((s) => {
+            s.slots.a = { x: 1 } as never;
+        });
+        expect(mirror.getState().slots).toEqual({ a: { x: 1 } });
+        expect(finalize()).toMatchObject({ slots: { a: { x: 1 } } });
+    });
+
+    it("is not finalized if a peer deleted the key", () => {
+        const { doc, mirror, finalize } = setup();
+        doc.getMap("shapes").delete("x");
+        doc.commit();
+        expect(mirror.getState().shapes).toEqual({ y: 5 });
+        expect(finalize()).toMatchObject({ shapes: { y: 5 } });
+        expect(doc.getMap("shapes").get("x")).toBeUndefined();
     });
 });

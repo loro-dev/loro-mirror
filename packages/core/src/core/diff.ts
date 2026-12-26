@@ -25,13 +25,18 @@ import {
 import { getMapFieldSchema } from "../schema/resolver.js";
 import { ChangeKinds, type Change } from "./mirror.js";
 import { CID_KEY } from "../constants.js";
+import { pairListItems } from "./list-pairing.js";
+import { longestIncreasingSubsequence } from "./lis.js";
+import { planTree, type TreeCreateStep, type TreeNodeInput } from "./tree-plan.js";
+import { treeNodeDataId } from "./container-ids.js";
+
+export { longestIncreasingSubsequence };
 
 import {
     containerIdToContainerType,
-    deepEqual,
     getRootContainerByType,
-    insertChildToMap,
     applySchemaToInferOptions,
+    deepEqual,
     isObjectLike,
     isStateAndSchemaOfType,
     isValueOfContainerType,
@@ -40,64 +45,26 @@ import {
     tryInferContainerType,
     tryUpdateToContainer,
     isArrayLike,
-    isTreeID,
-    defineCidProperty,
     valuesEqual,
     applyEncode,
+    getOwn,
     hasTransform,
 } from "./utils.js";
 
-/**
- * Finds the longest increasing subsequence of a sequence of numbers
- * @param sequence The sequence of numbers
- * @returns The longest increasing subsequence
- */
-export function longestIncreasingSubsequence(sequence: number[]): number[] {
-    const n = sequence.length;
-    const p = Array.from({ length: n }, () => -1);
-    const m: number[] = [];
-    for (let i = 0; i < n; i++) {
-        const x = sequence[i];
-        let low = 0;
-        let high = m.length;
-        while (low < high) {
-            const mid = Math.floor((low + high) / 2);
-            if (sequence[m[mid]] < x) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        if (low >= m.length) {
-            m.push(i);
-        } else {
-            m[low] = i;
-        }
-        if (low > 0) {
-            p[i] = m[low - 1];
-        }
-    }
-    const lis: number[] = [];
-    let k = m[m.length - 1];
-    for (let i = m.length - 1; i >= 0; i--) {
-        lis[i] = k;
-        k = p[k];
-    }
-    return lis;
-}
-
-/**
- * Helper Type for common list item information
- */
-type CommonListItemInfo = {
-    id: string;
-    oldIndex: number;
-    newIndex: number;
-    oldItem: unknown;
-    newItem: unknown;
-};
-
 type IdSelector<T> = (item: T) => string | undefined;
+
+/** Whether a list item can be updated within the container it is stored in. */
+function canContinueIn(
+    item: unknown,
+    oldValue: unknown,
+    newValue: unknown,
+): item is Container {
+    return (
+        isContainer(item) &&
+        isValueOfContainerType(item.kind(), oldValue) &&
+        isValueOfContainerType(item.kind(), newValue)
+    );
+}
 
 /**
  * Diffs a container between two states
@@ -298,177 +265,68 @@ export function diffTree(
     schema: LoroTreeSchema<Record<string, SchemaType>> | undefined,
     inferOptions?: InferContainerOptions,
 ): Change[] {
+    if (oldState === newState) return [];
+
+    const { steps, kept } = planTree(
+        oldState as TreeNodeInput[],
+        newState as TreeNodeInput[],
+    );
     const changes: Change[] = [];
-    if (oldState === newState) return changes;
 
-    type Node = { id?: string; data?: unknown; children?: unknown[] };
-
-    const toArray = (arr: ArrayLike) => arr as unknown as Node[];
-    const oldArr = toArray(oldState);
-    const newArr = toArray(newState);
-
-    // Walk helpers
-    type NodeInfo = { id: string; parent?: string; index: number; node: Node };
-
-    const oldInfoById = new Map<string, NodeInfo>();
-    const newInfoById = new Map<string, NodeInfo>();
-
-    function walk(arr: Node[], map: Map<string, NodeInfo>, parent?: string) {
-        for (let i = 0; i < arr.length; i++) {
-            const n = arr[i];
-            if (n && typeof n === "object" && typeof n.id === "string") {
-                map.set(n.id, { id: n.id, parent, index: i, node: n });
-            }
-            if (n && Array.isArray(n.children)) {
-                walk(
-                    n.children as Node[],
-                    map,
-                    typeof n.id === "string" ? n.id : undefined,
-                );
-            }
-        }
-    }
-
-    walk(oldArr, oldInfoById);
-    walk(newArr, newInfoById);
-
-    // Deletions (ids in old but not in new) – delete deepest nodes first
-    // TODO: PERF: maybe we don't need to sort by depth
-    const toDelete: NodeInfo[] = [];
-    for (const [id, info] of oldInfoById) {
-        if (!newInfoById.has(id)) toDelete.push(info);
-    }
-
-    // Compute depth for stable deletion order
-    const depth = (info: NodeInfo): number => {
-        let d = 0;
-        let p = info.parent ? oldInfoById.get(info.parent) : undefined;
-        while (p) {
-            d++;
-            p = p.parent ? oldInfoById.get(p.parent) : undefined;
-        }
-        return d;
-    };
-    toDelete.sort((a, b) => depth(b) - depth(a));
-    for (const info of toDelete) {
-        changes.push({
-            container: containerId,
-            kind: "tree-delete",
-            target: info.id as TreeID,
-        });
-    }
-
-    // Creates (nodes in new but not in old) – create parents before children (preorder)
-    //
-    // Why this is tricky for trees:
-    // - New nodes don't have stable IDs yet. Loro assigns a TreeID only when we actually
-    //   call `tree.createNode(...)`. But our app state must contain that ID afterwards so
-    //   that subsequent diffs and FROM_LORO events can reference it correctly.
-    // - When creating a parent and its children in the same batch, children's `parent`
-    //   TreeID is unknown at diff time (because the parent has not been created yet).
-    //
-    // Design:
-    // - We schedule a `tree-create` change per new node and attach an `onCreate(id)`
-    //   callback. When the create is applied, `onCreate` receives the real TreeID assigned
-    //   by Loro. We then:
-    //     1) write that ID back into the newState node (so user state now carries the
-    //        correct, canonical ID), and
-    //     2) patch any pending child creates so their `parent` field becomes this new ID.
-    // - This introduces an ordering requirement: apply tree creates one-by-one and invoke
-    //   `onCreate` immediately so downstream child creates have the right parent.
-    function pushCreates(
-        arr: Node[],
-        parent: string | undefined,
-        notifyWhenParentCreated?: ChangeKinds["treeCreate"][],
-    ) {
-        for (let i = 0; i < arr.length; i++) {
-            const n = arr[i];
-            const id = isTreeID(n.id) ? n.id : undefined;
-            const needCreate = !id || !oldInfoById.has(id);
-            const notifySet: ChangeKinds["treeCreate"][] = [];
-            if (needCreate) {
-                const c: ChangeKinds["treeCreate"] = {
-                    container: containerId,
-                    kind: "tree-create",
-                    parent: parent as TreeID | undefined,
-                    index: i,
-                    value: n?.data,
-                    // When Loro assigns the concrete TreeID for this newly created node,
-                    // we immediately:
-                    // - store it back onto the node in the newState (so future diffs/events
-                    //   use a consistent ID), and
-                    // - update any pending child create ops so their `parent` now refers to
-                    //   this new ID.
-                    onCreate: (id) => {
-                        n.id = id;
-                        for (const c of notifySet) {
-                            c.parent = id;
-                        }
-                    },
-                };
-                changes.push(c);
-                notifyWhenParentCreated?.push(c);
-            }
-
-            if (n && Array.isArray(n.children)) {
-                const pid = isTreeID(n.id) ? n.id : undefined;
-                if (needCreate) {
-                    // We don't yet know the parent's ID; collect children's create ops so
-                    // we can patch their `parent` after the parent is created.
-                    pushCreates(n.children as Node[], pid, notifySet);
-                } else {
-                    pushCreates(n.children as Node[], pid);
-                }
-            }
-        }
-    }
-
-    pushCreates(newArr, undefined);
-    // Moves and data updates for common nodes
-    for (const [id, newInfo] of newInfoById) {
-        const oldInfo = oldInfoById.get(id);
-        if (!oldInfo) continue; // created above
-
-        const parentChanged =
-            (oldInfo.parent ?? undefined) !== (newInfo.parent ?? undefined);
-        const indexChanged = oldInfo.index !== newInfo.index;
-        if (parentChanged || indexChanged) {
+    // Loro assigns the id of a new node when it is created, so steps below such
+    // a node get their parent from its `onCreate`. Changes must therefore be
+    // applied in order.
+    const waiting = new Map<TreeCreateStep, { parent?: TreeID }[]>();
+    for (const step of steps) {
+        if (step.type === "delete") {
             changes.push({
                 container: containerId,
-                kind: "tree-move",
-                target: id as TreeID,
-                parent: newInfo.parent as TreeID | undefined,
-                index: newInfo.index,
+                kind: "tree-delete",
+                target: step.id as TreeID,
             });
+            continue;
         }
+        const { parent, index } = step;
+        const position = {
+            container: containerId,
+            parent: typeof parent === "string" ? (parent as TreeID) : undefined,
+            index,
+        };
+        let change: ChangeKinds["treeCreate"] | ChangeKinds["treeMove"];
+        if (step.type === "move") {
+            change = {
+                ...position,
+                kind: "tree-move",
+                target: step.id as TreeID,
+            };
+        } else {
+            const below: { parent?: TreeID }[] = [];
+            waiting.set(step, below);
+            change = {
+                ...position,
+                kind: "tree-create",
+                value: step.node.data,
+                onCreate: (id) => {
+                    for (const child of below) child.parent = id;
+                },
+            };
+        }
+        if (typeof parent === "object") waiting.get(parent)?.push(change);
+        changes.push(change);
+    }
 
-        // Data updates: diff node.data via its map container id
-        try {
-            const tree = doc.getTree(containerId);
-            const node = tree.getNodeByID(id as TreeID);
-            if (node && schema) {
-                // Ensure $cid is present on incoming node.data when omitted.
-                const incoming = newInfo.node?.data;
-                if (
-                    incoming &&
-                    typeof incoming === "object" &&
-                    !(CID_KEY in (incoming as Record<string, unknown>))
-                ) {
-                    defineCidProperty(incoming, node.data.id);
-                }
-                const nested = diffContainer(
-                    doc,
-                    oldInfo.node?.data,
-                    newInfo.node?.data,
-                    node.data.id,
-                    schema.nodeSchema,
-                    inferOptions,
-                );
-                changes.push(...nested);
-            }
-        } catch (e) {
-            console.error(`Failed to diff node.data for node ${id}:`, e);
-        }
+    for (const { id, oldNode, newNode } of kept) {
+        if (oldNode.data === newNode.data) continue;
+        changes.push(
+            ...diffContainer(
+                doc,
+                oldNode.data ?? {},
+                newNode.data ?? {},
+                treeNodeDataId(id as TreeID),
+                schema?.nodeSchema,
+                inferOptions,
+            ),
+        );
     }
 
     return changes;
@@ -507,110 +365,58 @@ export function diffMovableList<S extends ArrayLike>(
     const changes: Change[] = [];
     if (oldState === newState) return changes;
 
-    type IndexItemMap = Map<string, { index: number; item: unknown }>;
+    const pairs = pairListItems(oldState, newState, idSelector);
+    const kept = new Set(pairs);
 
-    // 1) Build per-state maps and collect common items (ordered by new state)
-    const oldMap: IndexItemMap = new Map();
-    const newMap: IndexItemMap = new Map();
-    const common: CommonListItemInfo[] = [];
-
-    for (const [i, item] of oldState.entries()) {
-        const id = idSelector(item);
-        if (id) oldMap.set(id, { index: i, item });
-    }
-
-    for (const [newIndex, item] of newState.entries()) {
-        const id = idSelector(item);
-        // New items may not have an id yet (e.g., $cid is assigned during apply).
-        // Treat them as pure inserts later; only track items that already have an id.
-        if (!id) continue;
-        if (newMap.has(id)) throw new Error("Duplicate item id in new state");
-        newMap.set(id, { index: newIndex, item });
-        const oldEntry = oldMap.get(id);
-        if (oldEntry) {
-            common.push({
-                id,
-                oldIndex: oldEntry.index,
-                newIndex,
-                oldItem: oldEntry.item,
-                newItem: item,
-            });
-        }
-    }
-
-    // 2) Deletions (from highest index to lowest)
-    const deletions: ChangeKinds["delete"][] = [];
-    for (const [id, { index }] of oldMap) {
-        if (!newMap.has(id)) {
-            deletions.push({
-                container: containerId,
-                key: index,
-                value: undefined,
-                kind: "delete" as const,
-            });
-        }
-    }
-    deletions.sort((a, b) => (b.key as number) - (a.key as number));
-    changes.push(...deletions);
-
-    // 3) Moves (simulate post-deletion order; place each target item)
-    const oldCommonIds: string[] = [];
-    for (const item of oldState) {
-        const id = idSelector(item);
-        if (id && newMap.has(id)) oldCommonIds.push(id);
-    }
-    const newCommonIds: string[] = common.map((c) => c.id);
-    if (!deepEqual(oldCommonIds, newCommonIds)) {
-        // Need to move.
-        //
-        // Use LIS to keep the longest subsequence of items that are already in the correct
-        // relative order, and move only the remaining items. This minimizes the number of
-        // `move` operations for pure reorders.
-        const oldPosById = new Map<string, number>();
-        oldCommonIds.forEach((id, i) => oldPosById.set(id, i));
-        const oldPositionsInNewOrder = newCommonIds.map((id) => {
-            const pos = oldPosById.get(id);
-            if (pos == null) {
-                throw new Error("Invariant violation: common id missing in old state");
-            }
-            return pos;
+    // 1) Deletions (from highest index to lowest)
+    for (let i = oldState.length - 1; i >= 0; i--) {
+        if (kept.has(i)) continue;
+        changes.push({
+            container: containerId,
+            key: i,
+            value: undefined,
+            kind: "delete",
         });
-        const stableNewIndices = new Set(
-            longestIncreasingSubsequence(oldPositionsInNewOrder),
-        );
+    }
 
-        const order = [...oldCommonIds];
-        const idxOf = new Map<string, number>();
-        order.forEach((id, i) => idxOf.set(id, i));
-
-        for (let i = newCommonIds.length - 1; i >= 0; i--) {
-            const id = newCommonIds[i];
-            if (stableNewIndices.has(i)) continue;
-            const from = idxOf.get(id);
-            if (from == null) continue;
-
-            // Place `id` right before the already-processed "anchor" (the next id in new order).
-            // This matches the standard LIS-based list diff strategy and avoids index drift when
-            // earlier moves shift later indices.
-            const anchorId = i + 1 < newCommonIds.length ? newCommonIds[i + 1] : undefined;
-            const anchorIndex = anchorId ? idxOf.get(anchorId) : undefined;
-            if (anchorId && anchorIndex == null) {
-                throw new Error("Invariant violation: anchor id missing in current order");
+    // 2) Moves (simulate post-deletion order; place each target item)
+    //
+    // Items are identified by their old index. Use LIS to keep the longest
+    // subsequence of items that are already in the correct relative order, and move
+    // only the remaining items. This minimizes the number of `move` operations for
+    // pure reorders.
+    const targetOrder = pairs.filter((x): x is number => x !== undefined);
+    const order = [...targetOrder].sort((a, b) => a - b);
+    const stable = new Set(longestIncreasingSubsequence(targetOrder));
+    if (stable.size < targetOrder.length) {
+        const positionOf = new Map<number, number>();
+        order.forEach((oldIndex, i) => positionOf.set(oldIndex, i));
+        const currentPosition = (oldIndex: number) => {
+            const position = positionOf.get(oldIndex);
+            if (position === undefined) {
+                throw new Error("Invariant violation: item missing in current order");
             }
+            return position;
+        };
 
-            // `toIndex` is defined in the list *after* the removal.
-            //
-            // - If we have an anchor, we want to insert right before it.
-            // - If we don't have an anchor (end of the list), treat it as an append.
-            //
-            // For the anchor case, when `from < anchorIndex`, removing the element shifts
-            // the anchor left by 1, so we subtract 1.
-            const targetBeforeRemoval = anchorIndex ?? order.length;
-            let to = targetBeforeRemoval;
-            if (from < targetBeforeRemoval) {
-                to -= 1;
-            }
+        for (let i = targetOrder.length - 1; i >= 0; i--) {
+            if (stable.has(i)) continue;
+            const from = currentPosition(targetOrder[i]);
 
+            // Place the item right before the already-processed "anchor" (the next item
+            // in new order), or at the end if there is none. This avoids index drift
+            // when earlier moves shift later indices.
+            //
+            // `toIndex` is defined in the list *after* the removal, which shifts the
+            // anchor left by 1 when the item was in front of it.
+            const targetBeforeRemoval =
+                i + 1 < targetOrder.length
+                    ? currentPosition(targetOrder[i + 1])
+                    : order.length;
+            const to =
+                from < targetBeforeRemoval
+                    ? targetBeforeRemoval - 1
+                    : targetBeforeRemoval;
             if (from === to) continue;
 
             changes.push({
@@ -624,44 +430,46 @@ export function diffMovableList<S extends ArrayLike>(
 
             const [moved] = order.splice(from, 1);
             order.splice(to, 0, moved);
-            const start = Math.min(from, to);
-            const end = Math.max(from, to);
-            for (let i = start; i <= end; i++) idxOf.set(order[i], i);
+            for (let j = Math.min(from, to); j <= Math.max(from, to); j++) {
+                positionOf.set(order[j], j);
+            }
         }
     }
 
-    // 4) Insertions (items only in new state)
+    // 3) Insertions (items only in new state)
     const itemSchema = schema?.itemSchema;
     for (const [newIndex, item] of newState.entries()) {
-        const id = idSelector(item);
-        if (!id || !oldMap.has(id)) {
-            changes.push(
-                tryUpdateToContainer(
-                    {
-                        container: containerId,
-                        key: newIndex,
-                        value: item,
-                        kind: "insert",
-                    },
-                    true,
-                    itemSchema,
-                    inferOptions,
-                ),
-            );
-        }
+        if (pairs[newIndex] !== undefined) continue;
+        changes.push(
+            tryUpdateToContainer(
+                {
+                    container: containerId,
+                    key: newIndex,
+                    value: item,
+                    kind: "insert",
+                },
+                true,
+                itemSchema,
+                inferOptions,
+            ),
+        );
     }
 
-    // 5) Updates (for items present in both states)
-    for (const info of common) {
-        if (valuesEqual(itemSchema, info.oldItem, info.newItem, "deep-equality")) continue;
+    // 4) Updates (for items present in both states)
+    const movableList = doc.getMovableList(containerId);
+    for (const [newIndex, newItem] of newState.entries()) {
+        const oldIndex = pairs[newIndex];
+        if (oldIndex === undefined) continue;
+        const oldItem = oldState[oldIndex];
+        if (oldItem === newItem) continue;
+        if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
 
-        const movableList = doc.getMovableList(containerId);
-        const currentItem = movableList.get(info.oldIndex);
-        if (isContainer(currentItem)) {
+        const currentItem = movableList.get(oldIndex);
+        if (canContinueIn(currentItem, oldItem, newItem)) {
             const nested = diffContainer(
                 doc,
-                info.oldItem,
-                info.newItem,
+                oldItem,
+                newItem,
                 currentItem.id,
                 itemSchema,
                 inferOptions,
@@ -672,8 +480,8 @@ export function diffMovableList<S extends ArrayLike>(
                 tryUpdateToContainer(
                     {
                         container: containerId,
-                        key: info.newIndex,
-                        value: info.newItem,
+                        key: newIndex,
+                        value: newItem,
                         kind: "set",
                     },
                     true,
@@ -713,92 +521,62 @@ export function diffListWithIdSelector<S extends ArrayLike>(
     }
 
     const useContainer = !!(schema?.itemSchema.getContainerType() ?? true);
-    const oldItemsById = new Map<string, { item: unknown; index: number }>();
-    const newItemsById = new Map<string, { item: unknown; newIndex: number }>();
-
-    for (const [index, item] of oldState.entries()) {
-        const id = idSelector(item);
-        if (id) {
-            oldItemsById.set(id, { item, index });
-        }
+    // A LoroList cannot move items, so only the longest run of paired items that are
+    // already in order is kept. The others are deleted and inserted again.
+    const pairs = pairListItems(oldState, newState, idSelector);
+    const pairedNewIndexes: number[] = [];
+    const pairedOldIndexes: number[] = [];
+    pairs.forEach((oldIndex, newIndex) => {
+        if (oldIndex === undefined) return;
+        pairedNewIndexes.push(newIndex);
+        pairedOldIndexes.push(oldIndex);
+    });
+    const keptOldByNew = new Map<number, number>();
+    for (const i of longestIncreasingSubsequence(pairedOldIndexes)) {
+        keptOldByNew.set(pairedNewIndexes[i], pairedOldIndexes[i]);
     }
-
-    // Note: Items in the NEW state may legitimately be missing an ID when
-    // using $cid injection; IDs are stamped during apply. Treat them as new inserts
-    // later instead of throwing here.
-    for (const [newIndex, item] of newState.entries()) {
-        const id = idSelector(item);
-        if (id) {
-            newItemsById.set(id, { item, newIndex });
-        }
-    }
-
-    // Compute the longest common subsequence (LCS) between old/new id sequences via LIS on
-    // old indices in new order (ids are expected to be unique).
-    const commonIdsInNewOrder: string[] = [];
-    const oldIndexInNewOrder: number[] = [];
-    for (const item of newState) {
-        const id = idSelector(item);
-        if (!id) continue;
-        const oldInfo = oldItemsById.get(id);
-        if (!oldInfo) continue;
-        commonIdsInNewOrder.push(id);
-        oldIndexInNewOrder.push(oldInfo.index);
-    }
-
-    const keepIdSet = new Set<string>();
-    for (const i of longestIncreasingSubsequence(oldIndexInNewOrder)) {
-        keepIdSet.add(commonIdsInNewOrder[i]);
-    }
+    const keptOldIndexes = new Set(keptOldByNew.values());
 
     // 1) Deletions (from highest index to lowest).
     for (let i = oldState.length - 1; i >= 0; i--) {
-        const id = idSelector(oldState[i]);
-        if (!id || !keepIdSet.has(id)) {
-            changes.push({
-                container: containerId,
-                key: i,
-                value: undefined,
-                kind: "delete",
-            });
-        }
+        if (keptOldIndexes.has(i)) continue;
+        changes.push({
+            container: containerId,
+            key: i,
+            value: undefined,
+            kind: "delete",
+        });
     }
 
     // 2) Insertions (items that are new or moved).
     const itemSchema = schema?.itemSchema;
     for (const [newIndex, item] of newState.entries()) {
-        const id = idSelector(item);
-        if (!id || !keepIdSet.has(id)) {
-            changes.push(
-                tryUpdateToContainer(
-                    {
-                        container: containerId,
-                        key: newIndex,
-                        value: item,
-                        kind: "insert",
-                    },
-                    useContainer,
-                    itemSchema,
-                    inferOptions,
-                ),
-            );
-        }
+        if (keptOldByNew.has(newIndex)) continue;
+        changes.push(
+            tryUpdateToContainer(
+                {
+                    container: containerId,
+                    key: newIndex,
+                    value: item,
+                    kind: "insert",
+                },
+                useContainer,
+                itemSchema,
+                inferOptions,
+            ),
+        );
     }
 
     // 3) Updates for kept items (preserve nested containers when possible).
     const list = doc.getList(containerId);
-    for (const id of commonIdsInNewOrder) {
-        if (!keepIdSet.has(id)) continue;
-        const oldInfo = oldItemsById.get(id);
-        const newInfo = newItemsById.get(id);
-        if (!oldInfo || !newInfo) continue;
-
-        const oldItem = oldInfo.item;
-        const newItem = newInfo.item;
+    for (const [newIndex, oldIndex] of keptOldByNew) {
+        const oldItem = oldState[oldIndex];
+        const newItem = newState[newIndex];
+        if (oldItem === newItem) continue;
         if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
 
-        const itemOnLoro = list.get(oldInfo.index);
-        if (isContainer(itemOnLoro)) {
+        const itemOnLoro = list.get(oldIndex);
+        if (canContinueIn(itemOnLoro, oldItem, newItem)) {
             changes.push(
                 ...diffContainer(
                     doc,
@@ -812,7 +590,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
         } else {
             changes.push({
                 container: containerId,
-                key: newInfo.newIndex,
+                key: newIndex,
                 value: undefined,
                 kind: "delete",
             });
@@ -820,7 +598,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
                 tryUpdateToContainer(
                     {
                         container: containerId,
-                        key: newInfo.newIndex,
+                        key: newIndex,
                         value: newItem,
                         kind: "insert",
                     },
@@ -898,7 +676,7 @@ export function diffList<S extends ArrayLike>(
         if (valuesEqual(itemSchema, oldState[i], newState[i], "reference-equality")) continue;
 
         const itemOnLoro = list.get(i);
-        if (isContainer(itemOnLoro)) {
+        if (canContinueIn(itemOnLoro, oldState[i], newState[i])) {
             const nestedChanges = diffContainer(
                 doc,
                 oldState[i],
@@ -1155,21 +933,18 @@ export function diffMovableListByIndex(
         const itemOnLoro = list.get(i);
         const next = newState[i];
 
-        if (isContainer(itemOnLoro)) {
-            const ct = containerIdToContainerType(itemOnLoro.id);
-            if (ct && isValueOfContainerType(ct, next)) {
-                changes.push(
-                    ...diffContainer(
-                        doc,
-                        oldState[i],
-                        next,
-                        itemOnLoro.id,
-                        itemSchema,
-                        inferOptions,
-                    ),
-                );
-                continue;
-            }
+        if (canContinueIn(itemOnLoro, oldState[i], next)) {
+            changes.push(
+                ...diffContainer(
+                    doc,
+                    oldState[i],
+                    next,
+                    itemOnLoro.id,
+                    itemSchema,
+                    inferOptions,
+                ),
+            );
+            continue;
         }
 
         changes.push(
@@ -1241,11 +1016,31 @@ export function diffMap<S extends ObjectLike>(
     inferOptions?: InferContainerOptions,
 ): Change[] {
     const changes: Change[] = [];
-    const oldStateObj = oldState as Record<string, unknown>;
+    // The state shows defaults for fields that the doc lacks. Editing a draft must
+    // not write those, but an object assigned to a map that is still empty is
+    // meant to initialize it, so store all that it says.
+    const isAssigned = CID_KEY in oldState && !(CID_KEY in newState);
+    const isInitializing =
+        isAssigned && !!containerId && isEmptyMap(doc, containerId);
+    const oldStateObj = (isInitializing ? {} : oldState) as Record<
+        string,
+        unknown
+    >;
     const newStateObj = newState as Record<string, unknown>;
+    // Without a schema, the value alone does not tell whether a root is a list,
+    // a movable list or a tree, but the doc does if the root already exists.
+    let rootIds: Record<string, ContainerID> | undefined;
+    const existingRootType = (key: string) => {
+        if (containerId !== "") return undefined;
+        rootIds ??= doc.getShallowValue();
+        const id = getOwn(rootIds, key) as ContainerID | undefined;
+        if (id) return containerIdToContainerType(id);
+        // Roots can only be containers.
+        return typeof newStateObj[key] === "string" ? "Text" : undefined;
+    };
 
     // Check for removed keys
-    for (const key in oldStateObj) {
+    for (const key of Object.keys(oldStateObj)) {
         // Skip synthetic CID field for maps
         if (key === CID_KEY) {
             continue;
@@ -1255,7 +1050,7 @@ export function diffMap<S extends ObjectLike>(
         if (childSchemaForDelete && childSchemaForDelete.type === "ignore") {
             continue;
         }
-        if (!(key in newStateObj)) {
+        if (!Object.hasOwn(newStateObj, key)) {
             changes.push({
                 container: containerId,
                 key,
@@ -1266,19 +1061,19 @@ export function diffMap<S extends ObjectLike>(
     }
 
     // Check for added or modified keys
-    for (const key in newStateObj) {
+    for (const key of Object.keys(newStateObj)) {
         // Skip synthetic CID field for maps
         if (key === CID_KEY) {
             continue;
         }
-        const oldItem = oldStateObj[key];
+        const oldItem = getOwn(oldStateObj, key);
         const newItem = newStateObj[key];
 
         // Treat undefined values as non-existent fields.
         // This allows users to pass objects with undefined values without causing errors.
         if (newItem === undefined) {
             // If old item exists, we need to delete it
-            if (key in oldStateObj && oldItem !== undefined) {
+            if (oldItem !== undefined) {
                 const childSchemaForDelete = getMapFieldSchema(schema, key);
                 if (!(childSchemaForDelete && childSchemaForDelete.type === "ignore")) {
                     changes.push({
@@ -1311,6 +1106,7 @@ export function diffMap<S extends ObjectLike>(
             hasTransform(childSchema)
                 ? undefined
                 : (childSchema?.getContainerType() ??
+                  existingRootType(key) ??
                   tryInferContainerType(newItem, childInferOptions));
         if (
             childSchema?.getContainerType() &&
@@ -1325,9 +1121,16 @@ export function diffMap<S extends ObjectLike>(
             containerType = tryInferContainerType(newItem, childInferOptions);
         }
 
+        if (containerId === "" && !containerType) {
+            throw new Error(
+                `Cannot store a ${typeof newItem} in "${key}": the root of a LoroDoc only holds containers. ` +
+                    `Put it in a map, such as "meta".`,
+            );
+        }
+
         // Added new key: detect by property presence, not truthiness.
         // Using `!oldItem` breaks for valid falsy values like "" or null.
-        if (!(key in oldStateObj)) {
+        if (!Object.hasOwn(oldStateObj, key)) {
             // Inserted a new container
             if (
                 containerType &&
@@ -1367,17 +1170,6 @@ export function diffMap<S extends ObjectLike>(
                         key,
                         containerType,
                     );
-                    // Reattach $cid on the incoming object if missing when the child
-                    // is an existing map container but the new value omitted $cid.
-                    // This keeps container identity stable for subsequent updates.
-                    if (
-                        containerType === "Map" &&
-                        newItem &&
-                        typeof newItem === "object" &&
-                        !(CID_KEY in (newItem as Record<string, unknown>))
-                    ) {
-                        defineCidProperty(newItem, container.id);
-                    }
                     changes.push(
                         ...diffContainer(
                             doc,
@@ -1400,25 +1192,16 @@ export function diffMap<S extends ObjectLike>(
                 const map = container as LoroMap;
                 const child = map.get(key) as Container | undefined;
                 if (!child || !isContainer(child)) {
-                    changes.push(
-                        insertChildToMap(
-                            containerId,
-                            key,
-                            newStateObj[key],
-                            applySchemaToInferOptions(childSchema, inferOptions),
-                        ),
-                    );
+                    // The state shows a default, or the doc has a plain value.
+                    if (deepEqual(oldItem, newItem)) continue;
+                    changes.push({
+                        container: containerId,
+                        key,
+                        value: newItem,
+                        kind: "insert-container",
+                        childContainerType: containerType,
+                    });
                 } else {
-                    // Reattach $cid on the incoming object if missing when the child
-                    // is an existing map container but the new value omitted $cid.
-                    if (
-                        containerType === "Map" &&
-                        newItem &&
-                        typeof newItem === "object" &&
-                        !(CID_KEY in (newItem as Record<string, unknown>))
-                    ) {
-                        defineCidProperty(newItem, child.id);
-                    }
                     changes.push(
                         ...diffContainer(
                             doc,
@@ -1439,16 +1222,30 @@ export function diffMap<S extends ObjectLike>(
                 // Either the value has changed, or it was previously a container and now it's not,
                 // or it was not a container and now it is
                 changes.push(
-                    insertChildToMap(
-                        containerId,
-                        key,
-                        applyEncode(childSchema, newItem),
-                        applySchemaToInferOptions(childSchema, inferOptions),
-                    ),
+                    containerType &&
+                        isValueOfContainerType(containerType, newItem)
+                        ? {
+                              container: containerId,
+                              key,
+                              value: newItem,
+                              kind: "insert-container",
+                              childContainerType: containerType,
+                          }
+                        : {
+                              container: containerId,
+                              key,
+                              value: applyEncode(childSchema, newItem),
+                              kind: "insert",
+                          },
                 );
             }
         }
     }
 
     return changes;
+}
+
+function isEmptyMap(doc: LoroDoc, id: ContainerID): boolean {
+    const map = doc.getContainerById(id);
+    return map?.kind() === "Map" && (map as LoroMap).size === 0;
 }

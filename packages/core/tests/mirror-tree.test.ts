@@ -336,7 +336,7 @@ describe("LoroTree integration", () => {
         root.data.delete("title");
         doc.commit();
         await tick();
-        expect(m.getState().tree[0].data.title).toBeUndefined();
+        expect(m.getState().tree[0].data.title).toBe("");
     });
     it("FROM_LORO: move within same parent (forward and backward) updates order correctly", async () => {
         const doc = new LoroDoc();

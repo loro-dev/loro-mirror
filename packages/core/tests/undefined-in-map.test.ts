@@ -7,7 +7,7 @@ describe("undefined values in Map should be treated as non-existent fields", () 
         const testSchema = schema({
             root: schema.LoroMap({
                 name: schema.String(),
-                age: schema.Number(),
+                age: schema.Number({ required: false }),
             }),
         });
 
@@ -42,7 +42,7 @@ describe("undefined values in Map should be treated as non-existent fields", () 
             root: schema.LoroMap({
                 user: schema.LoroMap({
                     name: schema.String(),
-                    email: schema.String(),
+                    email: schema.String({ required: false }),
                 }),
             }),
         });
@@ -108,7 +108,7 @@ describe("undefined values in Map should be treated as non-existent fields", () 
         const testSchema = schema({
             root: schema.LoroMap({
                 name: schema.String(),
-                age: schema.Number(),
+                age: schema.Number({ required: false }),
             }),
         });
 

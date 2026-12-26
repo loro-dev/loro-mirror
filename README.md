@@ -232,8 +232,15 @@ const users = schema.LoroList(user, (x) => x.$cid);
     - **String / LoroText** → `""`
     - **Number** → `0`
     - **Boolean** → `false`
-    - **LoroList** → `[]`
+    - **LoroList / LoroMovableList / LoroTree** → `[]`
     - **LoroMap / Root** → Recursively aggregated defaults from child fields
+
+The state shows these defaults for fields that the doc lacks, for example because the doc is empty or was written with an older schema. Fields with `required: false` and no `defaultValue` stay absent.
+
+- Defaults are not written to the doc when it is read or when other fields change, so they cannot overwrite what a peer sets concurrently. `doc.toJSON()` therefore lacks them.
+- Setting a field in a draft to the default it already shows changes nothing, so it is not written either.
+- Assigning a new object to a map that is still empty in the doc stores every field you give, including those equal to a default: `mirror.setState({ settings: { theme: "light" } })`.
+- A nested map that only exists as a default has no `$cid` until something is written to it.
 
 #### Runtime Validation
 
@@ -253,6 +260,7 @@ const result = validateSchema(appSchema, {
 
 - `LoroList(item, idSelector?)`: Providing an `idSelector` enables more stable add/remove/update/move diffs; otherwise uses index-based comparison.
 - `LoroMovableList(item, idSelector)`: Native move operations (preserves element identity), ideal for drag-and-drop scenarios.
+- Items are matched by `$cid` first and by `idSelector` second. Ids may repeat: when two peers add the same id concurrently, both items remain after a merge, and each can still be edited, moved or deleted on its own. Mirror does not remove the duplicates for you. Items with equal ids that are passed without `$cid` are matched in order.
 
 ```ts
 const todoSchema = schema({
@@ -418,7 +426,7 @@ Loro Mirror uses a typed schema to map your app state to Loro containers. Common
 - `schema.LoroMovableList(itemSchema, idSelector, options?)`: movable list that emits move ops (requires `idSelector`)
 - `schema.LoroTree(nodeSchema, options?)`: hierarchical tree (`LoroTree`) with per-node `data` map
 
-Tree nodes have the shape `{ id?: string; data: T; children: Node<T>[] }`. Define a tree by passing a node `LoroMap` schema:
+Tree nodes have the shape `{ id: string; data: T; children: Node<T>[] }`. Loro assigns the `id`; pass `""` for a new node. Define a tree by passing a node `LoroMap` schema:
 
 ```ts
 import { schema } from "loro-mirror";
@@ -438,19 +446,20 @@ const mySchema = schema({ outline: schema.LoroTree(node) });
     - **`validateUpdates`**: boolean (default `true`) – validate new state against schema.
     - **`ignoreUnknownProperties`**: boolean (default `false`) – tolerate doc properties the schema does not declare (e.g. written by peers on a newer schema version): undeclared root keys are mirrored into state and `validateUpdates` no longer fails with `Unknown property`. State remains the source of truth — an unknown key removed from state is deleted from the doc as usual.
     - **`debug`**: boolean (default `false`) – log diffs and applied changes.
-    - **`checkStateConsistency`**: boolean (default `false`) – after non-ephemeral `setState` calls, assert the doc-backed base state equals the normalized `LoroDoc` snapshot.
+    - **`checkStateConsistency`**: boolean (default `false`) – after non-ephemeral `setState` calls, assert the doc-backed base state equals the normalized `LoroDoc` snapshot plus the [defaults](#default-values--creation) of fields it lacks.
     - **`inferOptions`**: `{ defaultLoroText?: boolean; defaultMovableList?: boolean; mergeableMapChildContainers?: boolean }` – influence container-type inference and Map child-container creation.
 
 - `getState(): State`: Returns the current in-memory state view.
 - `setState(updater, options?)`: Update state and sync to Loro. Runs synchronously. When `ephemeralStore` is configured, eligible changes are automatically routed through EphemeralStore. See [Ephemeral Patches](#ephemeral-patches).
     - **`updater`**: either a partial object to shallow-merge or a function that may mutate a draft (Immer-style) or return a new state object.
     - If the doc has uncommitted operations, they are committed and mirrored first (notifying subscribers with source `LORO`), so the updater always sees the latest doc. Do not edit the doc inside the updater: if that changes the mirrored state, `setState` throws without writing.
+    - If `setState` throws, neither the doc nor the state keeps any part of the update. If an error such as a throwing `encode` occurs after writing has started, the operations are undone, which leaves the attempt and its inverse in the doc history.
     - **`options`**: `{ tags?: string | string[]; finalizeTimeout?: number }` – tags are delivered to subscribers in metadata; `finalizeTimeout` (default 50 000 ms) controls the debounce delay before ephemeral values auto-commit.
 - `finalizeEphemeralPatches()`: Immediately commit pending ephemeral patches to LoroDoc (e.g. on `mouseup`).
 - `subscribe(callback): () => void`: Subscribe to state changes. `callback` receives `(state, metadata)` where `metadata` includes:
     - **`source`**: `UpdateSource` – `LORO` when changes came from the doc, `MIRROR` when a local Mirror API changed state, `EPHEMERAL` when state changed due to an EphemeralStore update.
     - **`tags`**: `string[] | undefined` – tags provided via `setState`.
-- `dispose()`: Unsubscribe internal listeners and clear subscribers.
+- `dispose()`: Unsubscribe internal listeners and clear subscribers. Ephemeral values that are not finalized are not written.
 - `checkStateConsistency()`: Manually trigger the consistency assertion described above.
 - `getContainerIds()`: Returns the set of registered Loro container IDs (advanced debugging aid).
 

@@ -272,15 +272,47 @@ export function isObject(value: unknown): value is Record<string, unknown> {
     return isPlainObjectValue(value);
 }
 
-// Keys that could cause prototype pollution if assigned directly
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const PROTO_KEY = "__proto__";
+
+/**
+ * Whether a map in the state leaves out `key` even if the doc has it. Peers can
+ * write any key, but Mirror sets `$cid` itself, and assigning `__proto__` would
+ * replace the prototype, or modify `Object.prototype` when reading through it.
+ */
+export function isReservedKey(key: unknown): boolean {
+    return key === CID_KEY || key === PROTO_KEY;
+}
+
+/** `target[key]`, but undefined instead of something inherited. */
+export function getOwn(target: unknown, key: string | number): unknown {
+    return target && typeof target === "object" && Object.hasOwn(target, key)
+        ? (target as Record<string | number, unknown>)[key]
+        : undefined;
+}
+
+/**
+ * Restore the prototypes in a plain value that Loro returned: it assigns the
+ * keys of an object one by one, so `__proto__` replaces the prototype. Modifies
+ * and returns `value`.
+ */
+export function restorePrototypes<T>(value: T): T {
+    if (Array.isArray(value)) {
+        for (const item of value) restorePrototypes(item);
+    } else if (isObject(value)) {
+        if (Object.getPrototypeOf(value) !== Object.prototype) {
+            Object.setPrototypeOf(value, Object.prototype);
+        }
+        for (const key of Object.keys(value)) restorePrototypes(value[key]);
+    }
+    return value;
+}
 
 /**
  * Recursively removes undefined values from an object.
  * This treats undefined values as non-existent fields.
  * Preserves non-enumerable properties like $cid.
  * Returns the original object if no undefined values are found.
- * Protects against prototype pollution by skipping unsafe keys.
+ * Protects against prototype pollution by skipping `__proto__`.
  */
 export function stripUndefined<T>(value: T): T {
     return stripUndefinedInner(value, 0, undefined);
@@ -347,10 +379,10 @@ function stripUndefinedInner<T>(
 
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
-            // Skip unsafe keys to prevent prototype pollution. This alone does not force a
-            // rebuild: an object whose only oddity is an unsafe key is returned untouched,
+            // Skip `__proto__` to prevent prototype pollution. This alone does not force a
+            // rebuild: an object whose only oddity is that key is returned untouched,
             // as it was before.
-            if (UNSAFE_KEYS.has(key)) {
+            if (key === PROTO_KEY) {
                 strippedValues[i] = DROPPED;
                 continue;
             }
@@ -378,8 +410,7 @@ function stripUndefinedInner<T>(
         // Copy non-enumerable properties (like $cid) first
         const allProps = Object.getOwnPropertyNames(value);
         for (const key of allProps) {
-            // Skip unsafe keys
-            if (UNSAFE_KEYS.has(key)) {
+            if (key === PROTO_KEY) {
                 continue;
             }
             const descriptor = Object.getOwnPropertyDescriptor(value, key);
@@ -404,6 +435,17 @@ function stripUndefinedInner<T>(
         return result as T;
     }
     return value;
+}
+
+/** Copy arrays and plain objects. Everything else, such as a Date, is shared. */
+export function copyPlain(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(copyPlain);
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
+        return value;
+    }
+    return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => [key, copyPlain(item)]),
+    );
 }
 
 /**
@@ -685,32 +727,6 @@ export function getRootContainerByType(
     }
 }
 
-/* Insert a child change to a map */
-export function insertChildToMap(
-    containerId: ContainerID | "",
-    key: string,
-    value: unknown,
-    inferOptions?: InferContainerOptions,
-): Change {
-    const ct = tryInferContainerType(value, inferOptions);
-    if (ct) {
-        return {
-            container: containerId,
-            key,
-            value,
-            kind: "insert-container",
-            childContainerType: ct,
-        };
-    }
-
-    return {
-        container: containerId,
-        key,
-        value,
-        kind: "insert",
-    };
-}
-
 /* Try to update a change to insert a container */
 export function tryUpdateToContainer(
     change: Change,
@@ -737,7 +753,12 @@ export function tryUpdateToContainer(
 
     // If containerType is nullish, or schema has a transform (in which case we shouldn't infer container type),
     // apply encode transform if it exists and return change
-    if (containerType == null || (schema && hasTransform(schema))) {
+    // The same goes for a value that does not fit, such as null for an optional map.
+    if (
+        containerType == null ||
+        !isValueOfContainerType(containerType, change.value) ||
+        (schema && hasTransform(schema))
+    ) {
         const encodedValue = applyEncode(schema, change.value);
         return encodedValue !== change.value
             ? {

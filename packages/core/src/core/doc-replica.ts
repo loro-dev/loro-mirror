@@ -24,6 +24,9 @@ export interface DocTransaction<T> {
      *
      * Throws without running `edit` if others changed the state since the
      * transaction started, since the edit would be based on outdated state.
+     *
+     * If `edit` throws, the operations it already added are undone before the
+     * error is rethrown.
      */
     write(edit: () => T | void, options?: CommitOptions): void;
 }
@@ -42,6 +45,8 @@ export interface DocTransaction<T> {
  *    events committed from inside a listener. Use `catchUp` to be sure.
  * 4. Never commit an empty transaction: that discards metadata the user set
  *    with `doc.setNextCommitOptions()`.
+ * 5. An edit that throws must not leave operations behind: the next commit, by
+ *    whoever, would publish them.
  */
 export class DocReplica<T> {
     /** `doc.frontiers()`, which also covers uncommitted operations. */
@@ -128,9 +133,16 @@ export class DocReplica<T> {
 
     private write(edit: () => T | void, options?: CommitOptions) {
         const { writing, ownVersion } = this;
+        const start = this.doc.frontiers();
         this.writing = true;
         try {
-            const result = edit();
+            let result: T | void;
+            try {
+                result = edit();
+            } catch (error) {
+                this.undoSince(start);
+                throw error;
+            }
             this.ownVersion = this.doc.frontiers();
             if (result !== undefined) this.advance(result);
             this.commit(options);
@@ -141,6 +153,26 @@ export class DocReplica<T> {
             this.writing = writing;
             this.ownVersion = ownVersion;
         }
+    }
+
+    /**
+     * Undo our own operations since `start`. Loro cannot drop operations, so
+     * this commits them and then their inverse.
+     */
+    private undoSince(start: Version) {
+        const failed = this.doc.frontiers();
+        if (sameVersion(failed, start)) return;
+        const before = this.current;
+        this.ownVersion = failed;
+        this.commit();
+        // Not `revertTo(start)`: that would also revert what listeners of the
+        // commit added.
+        this.doc.applyDiff(this.doc.diff(failed, start));
+        this.ownVersion = this.doc.frontiers();
+        this.commit();
+        this.catchUp();
+        // The contents are as before, so go back to the same objects.
+        this.advance(this.host.read(before) ?? before);
     }
 
     private commit(options?: CommitOptions) {

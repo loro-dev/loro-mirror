@@ -11,7 +11,10 @@ import {
 import { normalizeTreeJson, type NormalizedTreeNode } from "./tree-utils.js";
 import {
     defineCidProperty,
+    getOwn,
     hardenCidDescriptors,
+    isReservedKey,
+    restorePrototypes,
     isTreeID,
     applyDecode,
 } from "./utils.js";
@@ -60,6 +63,11 @@ export function applyEventBatchToState<T extends object>(
                   containerId: ContainerID,
                   mapKey?: string,
               ) => SchemaType | undefined;
+              /** Add what a map in the state has beyond its container. */
+              completeMap?: (
+                  containerId: ContainerID,
+                  map: Record<string, unknown>,
+              ) => void;
           },
 ): T {
     const textState = applySingleTextEvent(currentState, event);
@@ -80,6 +88,7 @@ export function applyEventBatchToState<T extends object>(
                 opts.nodeDataWithCid,
                 opts.getNodeDataCid,
                 opts.getSchemaForKey,
+                opts.completeMap,
             );
         }
     })(currentState);
@@ -197,10 +206,16 @@ function applySingleEventToDraft(
         containerId: ContainerID,
         mapKey?: string,
     ) => SchemaType | undefined,
+    completeMap?: (
+        containerId: ContainerID,
+        map: Record<string, unknown>,
+    ) => void,
 ) {
     if (isIgnoredByAncestor(e.target, ignoreSet, getContainerById)) {
         return;
     }
+    // The container is below a key that the state leaves out.
+    if (e.path.some(isReservedKey)) return;
 
     // Resolve the container node in state at the event path
     const { parent, key, node } = getParentKeyNodeByPath(draftRoot, e.path);
@@ -255,6 +270,7 @@ function applySingleEventToDraft(
                     containerToMirrorState,
                     getSchemaForKey,
                 );
+                completeMap?.(e.target, target);
             }
             break;
         case "list":
@@ -294,6 +310,7 @@ function applySingleEventToDraft(
                     e.target,
                     nodeDataWithCid,
                     getNodeDataCid,
+                    completeMap,
                 );
                 // Invalidate cache for this roots array after structural change
                 ROOTS_TREE_INDEX_CACHE.delete(target as MirrorState[]);
@@ -399,7 +416,7 @@ function getParentKeyNodeByPath(
                     current = undefined;
                 }
             } else if (parent && !Array.isArray(parent)) {
-                current = parent[segKey];
+                current = getOwn(parent, segKey) as MirrorState | undefined;
             } else {
                 current = undefined;
             }
@@ -496,6 +513,7 @@ function applyMapDiff(
 ) {
     if (!isJSONObject(targetObj)) return;
     for (const [k, v] of Object.entries(updated)) {
+        if (isReservedKey(k)) continue;
         // In Loro map diffs, `undefined` signals deletion. `null` is a valid value
         // and must be preserved.
         if (v === undefined) {
@@ -515,7 +533,10 @@ function applyMapDiff(
 
         // Apply decode transform if schema exists for this field
         const fieldSchema = getSchemaForKey?.(containerId, k);
-        targetObj[k] = applyDecode(fieldSchema, v) as MirrorState;
+        targetObj[k] = applyDecode(
+            fieldSchema,
+            restorePrototypes(v),
+        ) as MirrorState;
     }
 }
 
@@ -555,7 +576,10 @@ function applyListDelta(
                         : containerToMirrorStateWithoutSchema(c);
                 }
                 // Apply decode transform if schema exists for list items
-                return applyDecode(itemSchema, it) as MirrorState;
+                return applyDecode(
+                    itemSchema,
+                    restorePrototypes(it),
+                ) as MirrorState;
             });
             targetArr.splice(index, 0, ...items);
             index += items.length;
@@ -591,6 +615,10 @@ function applyTreeDiff(
         treeId: ContainerID,
         nodeId: TreeID,
     ) => string | undefined,
+    completeMap?: (
+        containerId: ContainerID,
+        map: Record<string, unknown>,
+    ) => void,
 ) {
     type Node = StateTreeNode;
 
@@ -610,7 +638,10 @@ function applyTreeDiff(
             };
             if (treeId && nodeDataWithCid?.(treeId)) {
                 const cid = getNodeDataCid?.(treeId, d.target);
-                if (cid) defineCidProperty(node.data, cid as ContainerID);
+                if (cid) {
+                    defineCidProperty(node.data, cid as ContainerID);
+                    completeMap?.(cid as ContainerID, node.data);
+                }
             }
             const idx = clampIndex(d.index, arr.length + 1);
             arr.splice(idx, 0, node);
@@ -758,14 +789,14 @@ function containerToMirrorStateWithoutSchema(c: Container): MirrorState {
         const raw = (
             c as Exclude<Container, LoroCounter>
         ).toJSON() as unknown[];
-        return normalizeTreeJson(raw, {
+        return normalizeTreeJson(restorePrototypes(raw), {
             isTreeData: isJSONObject,
             createEmptyData: (): MirrorStateObject => ({}),
         }) as unknown as MirrorState;
     }
-    return (
-        c as Exclude<Container, LoroCounter>
-    ).toJSON() as unknown as MirrorState;
+    return restorePrototypes(
+        (c as Exclude<Container, LoroCounter>).toJSON(),
+    ) as unknown as MirrorState;
 }
 
 // Check if a target or any of its ancestors is in ignore set

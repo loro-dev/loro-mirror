@@ -76,6 +76,24 @@ without committing, and from inside listeners. When changing it or `Mirror`:
 - Loro resolves container paths against the live doc, uncommitted operations
   included. Apply such paths to the state only inside `replica.view` or
   `transact`, where both are at the same version.
+- An `edit` that throws must leave no operations behind: `write` undoes them.
+- Do not set `$cid` or tree node ids while writing. `bindContainerIds`
+  (`container-ids.ts`) sets them once, from the doc, after everything is written.
+  Its shortcut for unchanged list ends relies on how list diffs work.
+- Structural tree changes come from `planTree` (`tree-plan.ts`), which simulates
+  every step. Matching of nodes by id must stay shared via `matchTreeNodes`.
 - `DocReplicaHost.onChange` runs mid-operation and must not call user code.
+- The state shows schema defaults for required fields the doc lacks
+  (`missing-fields.ts`). Every way a map enters the state must add them: reading,
+  events (`completeMap`) and writing (`bindContainerIds`). Never write them to
+  the doc unless the user assigns an object to a map that is empty there.
+- Peers can write any key. Skip `isReservedKey` keys wherever a map is read or
+  an event path is followed, and look up keys with `getOwn`, never with `in` or
+  through the prototype: `state["__proto__"]` is `Object.prototype`.
+- Never put an object of the caller into the state; `bindContainerIds` copies.
+- Validate an update against the previous state (`schema/validation.ts`), so
+  that bad data from a peer does not block unrelated updates.
+- Continue in an existing container only if the new value fits its type
+  (`canContinueIn`); otherwise replace it.
 - Rereading the state must return unchanged parts as the same objects
   (`reuseUnchanged`) and must not modify the previous state.

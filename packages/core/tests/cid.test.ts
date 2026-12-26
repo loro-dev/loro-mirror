@@ -276,6 +276,10 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         const s = schema({ m: schema.LoroMap({ name: schema.String() }) });
         const m = new Mirror({ doc, schema: s });
 
+        m.setState((draft) => {
+            draft.m.name = "a";
+        });
+
         // Take a baseline of Loro JSON
         const before = JSON.stringify(doc.toJSON());
 
@@ -289,17 +293,18 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(after).toBe(before);
     });
 
-    it("TO_LORO + consistency check: changing $cid throws divergence error", () => {
+    it("TO_LORO + consistency check: ignores a changed $cid", () => {
         const doc = new LoroDoc();
         const s = schema({ m: schema.LoroMap({ label: schema.String() }) });
         const m = new Mirror({ doc, schema: s, checkStateConsistency: true });
 
-        expect(() => {
-            m.setState((draft: any) => {
-                draft.m.label = "ok";
-                draft.m[CID_KEY] = "tamper"; // should be ignored to Loro and trigger consistency error
-            });
-        }).toThrow();
+        const cid = m.getState().m[CID_KEY];
+        m.setState((draft: any) => {
+            draft.m.label = "ok";
+            draft.m[CID_KEY] = "tamper";
+        });
+        expect(doc.toJSON()).toEqual({ m: { label: "ok" } });
+        expect(m.getState().m[CID_KEY]).toBe(cid);
     });
 
     it("list items: $cid values exist and are unique per item", async () => {

@@ -3,11 +3,9 @@
  */
 import { setAutoFreeze } from "immer";
 import { produce } from "./immer-instance.js";
-// Mirror mutates the pending state in place while applying changes (see `stampCid`),
-// so nothing it produces may be frozen. The private instance in `./immer-instance.js`
-// already disables freezing for our own `produce` calls; this global call additionally
-// covers values the host application builds with its own `produce` and hands to
-// `setState`, which Mirror would otherwise be unable to stamp.
+// Mirror itself accepts frozen values and does not need this. It stays because it is
+// observable: the host application's own `produce` would start to freeze its results,
+// including any part of the mirrored state in them.
 setAutoFreeze(false);
 import {
     Container,
@@ -48,13 +46,12 @@ import {
     isLoroMapSchema,
     isLoroMovableListSchema,
     isLoroTreeSchema,
-    LoroListSchema,
     LoroMapSchema,
     RootSchemaType,
     SchemaType,
     schemaContainsIgnoreField,
-    validateSchema,
 } from "../schema/index.js";
+import { validate } from "../schema/validation.js";
 import {
     getChildContainerSchema,
     getChildSchema,
@@ -62,15 +59,18 @@ import {
 } from "../schema/resolver.js";
 import {
     deepEqual,
-    inferContainerTypeFromValue,
     isObject,
     isValueOfContainerType,
     applySchemaToInferOptions,
     schemaToContainerType,
     tryInferContainerType,
+    getOwn,
     getRootContainerByType,
     defineCidProperty,
     hardenCidDescriptors,
+    hasTransform,
+    isReservedKey,
+    restorePrototypes,
     stripUndefined,
     applyDecode,
     applyEncode,
@@ -80,6 +80,8 @@ import {
     reuseUnchanged,
 } from "./utils.js";
 import { diffContainer, diffTree } from "./diff.js";
+import { bindContainerIds } from "./container-ids.js";
+import { getFieldDefault, getMissingFields } from "./missing-fields.js";
 import { CID_KEY } from "../constants.js";
 
 // Plain JSON-like value used for state snapshots
@@ -291,9 +293,8 @@ export type ChangeKinds = {
         parent?: TreeID;
         index: number;
         value?: unknown; // initial node.data
-        // Called immediately after the node is created in Loro so we can:
-        // 1) write the assigned TreeID back onto the newState node (users cannot know it ahead of time), and
-        // 2) patch any queued child `tree-create` ops to point to this node as their `parent`.
+        // Called immediately after the node is created in Loro so we can
+        // patch queued changes that place other nodes below this one.
         //
         // Note: this implies an ordering requirement when applying changes — tree creates must be
         // applied one-by-one and `onCreate` invoked right away to ensure children have the correct parent.
@@ -408,6 +409,12 @@ export type SubscriberCallback<T> = (
     metadata: UpdateMetadata,
 ) => void;
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+    return (
+        typeof (value as PromiseLike<unknown> | undefined)?.then === "function"
+    );
+}
+
 function normalizeTags(tags: SetStateOptions["tags"]): string[] | undefined {
     if (!tags) return undefined;
     return Array.isArray(tags) ? tags : [tags];
@@ -457,6 +464,90 @@ function walkWithSchema(
             visit,
             other[key],
         );
+    }
+}
+
+/** Whether any container appears in a list or map by this event. */
+function insertsContainers(batch: LoroEventBatch): boolean {
+    return batch.events.some(({ diff }) => {
+        if (diff.type === "map") {
+            return Object.values(diff.updated).some(isContainer);
+        }
+        if (diff.type !== "list") return false;
+        return diff.diff.some(({ insert }) => insert?.some(isContainer));
+    });
+}
+
+/**
+ * Throw if a part of `value` that is not in `old` contains something Loro cannot
+ * store. Ignore values are not stored, and encoders may accept anything.
+ */
+function assertStorable(
+    value: unknown,
+    old: unknown,
+    schema: SchemaType | undefined,
+    path: string[] = [],
+): void {
+    if (value === old || schema?.type === "ignore") return;
+    if (hasTransform(schema)) return;
+    const reject = (what: string) => {
+        throw new Error(
+            `Cannot store ${what} in LoroDoc (at "${path.join(".")}")`,
+        );
+    };
+    if (["function", "symbol", "bigint"].includes(typeof value)) {
+        reject(`a ${typeof value}`);
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+        if (value instanceof Uint8Array) return;
+        // A Date, Map, Set or the like would silently lose its content.
+        const tag = Object.prototype.toString.call(value).slice(8, -1);
+        if (tag !== "Object") reject(`a ${tag}`);
+        if (Object.hasOwn(value, "__proto__")) reject('the key "__proto__"');
+    }
+    if (isLoroTreeSchema(schema) && Array.isArray(value)) {
+        const oldNodes = (Array.isArray(old) ? old : []) as MirrorStateObject[];
+        for (const [i, node] of (value as MirrorStateObject[]).entries()) {
+            const at = [...path, String(i)];
+            const oldNode = oldNodes[i];
+            assertStorable(node.data, oldNode?.data, schema.nodeSchema, [
+                ...at,
+                "data",
+            ]);
+            assertStorable(node.children, oldNode?.children, schema, [
+                ...at,
+                "children",
+            ]);
+        }
+        return;
+    }
+    if (Array.isArray(value)) {
+        const before: unknown[] = Array.isArray(old) ? old : [];
+        const itemSchema = getChildSchema(schema);
+        for (let i = 0; i < value.length; i++) {
+            const item: unknown = value[i];
+            const at = [...path, String(i)];
+            if (item === undefined && itemSchema?.type !== "ignore") {
+                throw new Error(
+                    `Cannot store undefined in a list (at "${at.join(".")}"). Use null or remove the item.`,
+                );
+            }
+            if (item !== before[i]) {
+                assertStorable(item, before[i], itemSchema, at);
+            }
+        }
+        return;
+    }
+    if (!isObject(value)) return;
+    const before = (old ?? {}) as Record<string, unknown>;
+    const after = value as Record<string, unknown>;
+    for (const key of Object.keys(after)) {
+        const child = after[key];
+        if (child === before[key]) continue;
+        assertStorable(child, before[key], getChildSchema(schema, key), [
+            ...path,
+            key,
+        ]);
     }
 }
 
@@ -562,7 +653,7 @@ export class Mirror<S extends SchemaType> {
         } else {
             const hinted = normalizeInitialShapeShallow(initForMerge);
             for (const [k, v] of Object.entries(hinted)) {
-                if (!(k in baseState)) baseState[k] = v;
+                if (!Object.hasOwn(baseState, k)) baseState[k] = v;
             }
         }
 
@@ -603,6 +694,48 @@ export class Mirror<S extends SchemaType> {
             this.replica.dispose();
         });
         this.state = this.composeState(this.state);
+        this.warnAboutUnusedInitialState();
+    }
+
+    /** `initialState` only gives roots a shape. Most likely more was meant. */
+    private warnAboutUnusedInitialState() {
+        const state = this.replica.state as Record<string, unknown>;
+        for (const [key, given] of Object.entries(
+            this.options.initialState ?? {},
+        )) {
+            if (this.ignoredRootKeys.has(key)) continue;
+            const actual = getOwn(state, key);
+            const isUnused = isObject(given)
+                ? isObject(actual) &&
+                  !this.rootHasContent(key) &&
+                  Object.keys(given).some(
+                      (field) =>
+                          given[field] !== undefined &&
+                          !this.isIgnoredField(key, field) &&
+                          !deepEqual(given[field], getOwn(actual, field)),
+                  )
+                : (Array.isArray(given) || typeof given === "string") &&
+                  given.length > 0 &&
+                  (actual as unknown[] | string | undefined)?.length === 0;
+            if (!isUnused) continue;
+            console.warn(
+                `initialState does not set the content of "${key}", which the doc lacks. ` +
+                    `Write it with setState once you know that no peer has it already.`,
+            );
+        }
+    }
+
+    private rootHasContent(key: string): boolean {
+        const id = getOwn(this.doc.getShallowValue(), key) as
+            | ContainerID
+            | undefined;
+        const root = id && this.doc.getContainerById(id);
+        return root?.kind() === "Map" && (root as LoroMap).size > 0;
+    }
+
+    private isIgnoredField(rootKey: string, field: string): boolean {
+        const root = getChildSchema(this.schema, rootKey);
+        return getChildSchema(root, field)?.type === "ignore";
     }
 
     /**
@@ -929,10 +1062,16 @@ export class Mirror<S extends SchemaType> {
         try {
             // With canonicalized paths this updates roots precisely; no
             // additional root refresh is required.
-            return this.applyNormalizedLoroEventToState(
+            const next = this.applyNormalizedLoroEventToState(
                 previous,
                 this.normalizeLoroEventBatch(filtered),
             );
+            // A moved list item arrives as a deletion and an insertion, for
+            // which it is read from the doc again.
+            if (this.hasNestedIgnoreFields && insertsContainers(filtered)) {
+                this.carryNestedIgnoreValues(previous, next);
+            }
+            return next;
         } finally {
             this.registerContainersFromLoroEvent(filtered);
         }
@@ -1070,6 +1209,10 @@ export class Mirror<S extends SchemaType> {
                         return undefined;
                     }
                 },
+                completeMap: (containerId, map) => {
+                    const schema = this.getContainerSchema(containerId);
+                    Object.assign(map, getMissingFields(map, schema));
+                },
                 getSchemaForKey: (containerId, mapKey) => {
                     return getChildSchema(
                         this.getContainerSchema(containerId),
@@ -1105,7 +1248,7 @@ export class Mirror<S extends SchemaType> {
                     target = undefined;
                     break;
                 }
-                target = (target as Record<string | number, unknown>)[segment];
+                target = getOwn(target, segment);
             }
 
             if (target && typeof target === "object") {
@@ -1257,7 +1400,7 @@ export class Mirror<S extends SchemaType> {
     /**
      * Apply a set of changes to the Loro document
      */
-    private applyChangesToLoro(changes: Change[], pendingState?: InferType<S>) {
+    private applyChangesToLoro(changes: Change[]) {
         // Group changes by container for batch processing
         const changesByContainer = new Map<ContainerID | "", Change[]>();
 
@@ -1275,16 +1418,12 @@ export class Mirror<S extends SchemaType> {
         ] of changesByContainer.entries()) {
             if (containerId === "") {
                 // Handle root level changes
-                this.applyRootChanges(containerChanges, pendingState);
+                this.applyRootChanges(containerChanges);
             } else {
                 // Handle container-specific changes
                 const container = this.doc.getContainerById(containerId);
                 if (container) {
-                    this.applyContainerChanges(
-                        container,
-                        containerChanges,
-                        pendingState,
-                    );
+                    this.applyContainerChanges(container, containerChanges);
                 } else {
                     throw new Error(
                         `Container not found for ID: ${containerId}.
@@ -1298,7 +1437,7 @@ export class Mirror<S extends SchemaType> {
     /**
      * Update root-level fields
      */
-    private applyRootChanges(changes: Change[], pendingState?: InferType<S>) {
+    private applyRootChanges(changes: Change[]) {
         for (const change of changes) {
             if (!hasKeyProp(change)) continue;
             const { key, value } = change;
@@ -1310,33 +1449,14 @@ export class Mirror<S extends SchemaType> {
                 >
             )?.definition?.[keyStr];
             const type =
-                fieldSchema?.type ||
-                inferContainerTypeFromValue(value, this.options?.inferOptions);
-            let container: Container | null = null;
-
-            // Create or get the container based on the schema type
-            if (type === "loro-map") {
-                container = this.doc.getMap(keyStr);
-            } else if (type === "loro-list") {
-                container = this.doc.getList(keyStr);
-            } else if (type === "loro-text") {
-                container = this.doc.getText(keyStr);
-            } else if (type === "loro-movable-list") {
-                container = this.doc.getMovableList(keyStr);
-            } else if (type === "loro-tree") {
-                container = this.doc.getTree(keyStr);
-            } else {
-                throw new Error();
+                (fieldSchema && schemaToContainerType(fieldSchema)) ??
+                (change as ChangeKinds["insertContainer"]).childContainerType;
+            if (!type) {
+                throw new Error(`"${keyStr}" cannot be a root of a LoroDoc`);
             }
+            const container = getRootContainerByType(this.doc, keyStr, type);
 
             this.registerContainerWithRegistry(container.id, fieldSchema);
-
-            // Inject $cid for root maps into pending state immediately
-            if (pendingState && container.kind() === "Map") {
-                const rootObj = pendingState as Record<string, unknown>;
-                const child = rootObj[keyStr];
-                this.stampCid(child, container.id);
-            }
 
             // Apply direct changes to the container
             this.updateTopLevelContainer(container, value);
@@ -1346,11 +1466,7 @@ export class Mirror<S extends SchemaType> {
     /**
      * Apply multiple changes to a container
      */
-    private applyContainerChanges(
-        container: Container,
-        changes: Change[],
-        _pendingState?: InferType<S>,
-    ) {
+    private applyContainerChanges(container: Container, changes: Change[]) {
         // Apply changes in bulk by container type
         switch (container.kind()) {
             case "Map": {
@@ -1358,9 +1474,6 @@ export class Mirror<S extends SchemaType> {
 
                 for (const change of changes) {
                     const { key, value, kind } = change as MapChangeKinds;
-                    if (key === "") {
-                        continue; // Skip empty key
-                    }
                     // If schema marks this key as Ignore, skip writing to Loro
                     const fieldSchema = this.getSchemaForChild(
                         container.id,
@@ -1383,17 +1496,18 @@ export class Mirror<S extends SchemaType> {
                                       fieldSchema,
                                   )
                                 : undefined;
-                        const inserted = this.insertContainerIntoMap(
+                        this.insertContainerIntoMap(
                             map,
                             schema,
                             key as string,
                             value,
                             childInfer,
                         );
-                        // Stamp $cid into the pendingState value for child maps
-                        this.stampCid(value, inserted.id);
                     } else if (kind === "delete") {
-                        map.delete(key as string);
+                        // The state may show a default for a missing key.
+                        if (map.get(key as string) !== undefined) {
+                            map.delete(key as string);
+                        }
                     } else {
                         throw new Error("Unsupported change kind for map");
                     }
@@ -1532,9 +1646,7 @@ export class Mirror<S extends SchemaType> {
                             );
                         }
                         this.registerContainerHandle(newContainer, schema);
-                        this.initializeContainer(newContainer, schema, value);
-                        // Stamp $cid into pending state when replacing with a map container
-                        this.stampCid(value, newContainer.id);
+                        this.initializeContainer(newContainer, value);
                     } else {
                         throw new Error();
                     }
@@ -1558,43 +1670,26 @@ export class Mirror<S extends SchemaType> {
             }
             case "Tree": {
                 const tree = container as LoroTree;
-                // Determine node schema for initializing new nodes
-                let nodeSchema: ContainerSchemaType | undefined;
-                const parentSchema = this.getContainerSchema(tree.id);
-                if (parentSchema && isLoroTreeSchema(parentSchema)) {
-                    nodeSchema = parentSchema.nodeSchema as ContainerSchemaType;
-                }
+                const treeSchema = this.getContainerSchema(tree.id);
+                const nodeSchema = isLoroTreeSchema(treeSchema)
+                    ? treeSchema.nodeSchema
+                    : undefined;
 
                 for (const change of changes) {
                     if (change.kind === "tree-create") {
-                        const newNode = tree.createNode(
+                        const { data, id } = tree.createNode(
                             change.parent,
                             change.index,
                         );
-                        // Propagate the concrete TreeID back into the in-memory newState and
-                        // fix up any pending child creates that depend on this parent's ID.
-                        change.onCreate(newNode.id);
-                        if (nodeSchema) {
-                            this.registerContainerHandle(
-                                newNode.data,
-                                nodeSchema,
+                        change.onCreate(id);
+                        if (!nodeSchema) {
+                            this.inferOptionsByContainerId.set(
+                                data.id,
+                                this.getInferOptionsForContainer(tree.id),
                             );
-                            this.initializeContainer(
-                                newNode.data,
-                                nodeSchema,
-                                change.value,
-                            );
-                            // Stamp $cid into node.data in pending state
-                            if (
-                                isLoroMapSchema(nodeSchema) &&
-                                isObject(change.value)
-                            ) {
-                                defineCidProperty(
-                                    change.value,
-                                    newNode.data.id,
-                                );
-                            }
                         }
+                        this.registerContainerHandle(data, nodeSchema);
+                        this.initializeContainer(data, change.value);
                     } else if (change.kind === "tree-move") {
                         tree.move(change.target, change.parent, change.index);
                     } else if (change.kind === "tree-delete") {
@@ -1672,176 +1767,15 @@ export class Mirror<S extends SchemaType> {
                 );
             }
 
-            // Get the idSelector function from the schema
-            const idSelector = schema?.idSelector;
-            const itemSchema = schema?.itemSchema;
-
-            // Clear out the list first to avoid duplicate items
-            // Instead of clearing the entire list, which can leave it empty if there's an error,
-            // we'll replace items one by one and only remove items that aren't in the new list
-            if (idSelector) {
-                // If we have an ID selector, we can use it for more intelligent updates
-                this.updateListWithIdSelector(
-                    list,
-                    value,
-                    idSelector,
-                    itemSchema!,
-                );
-            } else {
-                this.updateListByIndex(list, value, itemSchema);
-            }
+            this.updateListByIndex(list, value, schema?.itemSchema);
         } else {
             throw new Error("List value must be an array");
         }
     }
 
     /**
-     * Update a list using ID selector for efficient updates
-     */
-    private updateListWithIdSelector(
-        list: LoroList | LoroMovableList,
-        newItems: unknown[],
-        idSelector: (item: unknown) => string | null,
-        itemSchema: SchemaType,
-    ) {
-        // First, map current items by ID
-        const currentItemsById = new Map<
-            string,
-            { item: unknown; index: number }
-        >();
-        const currentLength = list.length;
-
-        for (let i = 0; i < currentLength; i++) {
-            const item = list.get(i);
-            try {
-                if (item) {
-                    const id = idSelector(item);
-                    if (id) {
-                        currentItemsById.set(id, { item, index: i });
-                    }
-                }
-            } catch (e) {
-                if (this.options.debug) {
-                    console.warn(`Error getting ID for current list item:`, e);
-                }
-            }
-        }
-
-        // Then map new items by ID
-        const newItemsById = new Map<
-            string,
-            { item: unknown; index: number }
-        >();
-
-        // Helper function to get ID from either LoroMap or plain object
-        const getIdFromItem = (item: unknown) => {
-            if (!item) return null;
-
-            try {
-                // First try using the idSelector directly (for LoroMap objects)
-                const id = idSelector(item);
-                if (id) return id;
-            } catch (e) {
-                // If that fails, try to extract ID from plain object
-                if (this.options.debug) {
-                    console.warn(`Error using ID selector directly:`, e);
-                }
-
-                // If idSelector tries to call .get("id"), we can try to access .id directly
-                const idProp = (item as { id?: unknown }).id;
-                if (typeof idProp === "string") {
-                    return idProp;
-                }
-            }
-            return null;
-        };
-
-        newItems.forEach((item, index) => {
-            try {
-                const id = getIdFromItem(item);
-                if (id) {
-                    newItemsById.set(id, { item, index });
-                } else {
-                    throw new Error(`Item at index ${index} has no ID`);
-                }
-            } catch (e) {
-                if (this.options.debug) {
-                    console.warn(
-                        `Error getting ID for new list item at index ${index}:`,
-                        e,
-                    );
-                }
-            }
-        });
-
-        // Find items to remove (in current but not in new)
-        const itemsToRemove: number[] = [];
-        for (const [id, { index }] of currentItemsById.entries()) {
-            if (!newItemsById.has(id)) {
-                itemsToRemove.push(index);
-            }
-        }
-
-        // Sort in reverse order to remove higher indices first (to avoid index shifting issues)
-        itemsToRemove.sort((a, b) => b - a);
-
-        // Remove items that aren't in the new list
-        for (const index of itemsToRemove) {
-            list.delete(index, 1);
-        }
-
-        // Now go through the new list and add or update items
-        let currentIndex = 0;
-
-        for (let i = 0; i < newItems.length; i++) {
-            const newItem = newItems[i];
-            let id: string | null = null;
-
-            try {
-                id = getIdFromItem(newItem);
-            } catch (e) {
-                console.warn(`Error getting ID for new item at index ${i}:`, e);
-                continue;
-            }
-
-            if (!id) continue;
-
-            const currentEntry = currentItemsById.get(id);
-
-            if (currentEntry) {
-                // Item exists, update if needed
-                const currentItem = list.get(currentIndex);
-                if (!deepEqual(currentItem, newItem)) {
-                    // Only update if different
-                    list.delete(currentIndex, 1);
-                    this.insertItemIntoList(
-                        list,
-                        currentIndex,
-                        newItem,
-                        itemSchema,
-                    );
-                }
-            } else {
-                // New item, insert at current position
-                this.insertItemIntoList(
-                    list,
-                    currentIndex,
-                    newItem,
-                    itemSchema,
-                );
-            }
-
-            currentIndex++;
-        }
-
-        // Truncate any remaining items if the new list is shorter
-        if (currentIndex < list.length) {
-            list.delete(currentIndex, list.length - currentIndex);
-        }
-    }
-
-    /**
-     * Update a list by index (for lists without an ID selector)
+     * Make a list that the state did not contain yet hold `newItems`. It may
+     * have old items, for example a mergeable list that is created again.
      */
     private updateListByIndex(
         list: LoroList | LoroMovableList,
@@ -1896,7 +1830,7 @@ export class Mirror<S extends SchemaType> {
         if (itemSchema && isContainerSchema(itemSchema)) {
             containerSchema = itemSchema;
             containerType = schemaToContainerType(itemSchema);
-        } else {
+        } else if (!itemSchema || itemSchema.type === "any") {
             containerType = tryInferContainerType(item, effectiveInfer);
         }
 
@@ -1944,9 +1878,17 @@ export class Mirror<S extends SchemaType> {
             tags,
         };
 
+        // The update is done, so an error in one subscriber must not keep it from
+        // the others.
+        const errors: unknown[] = [];
         for (const subscriber of this.subscribers) {
-            subscriber(this.state, metadata);
+            try {
+                subscriber(this.state, metadata);
+            } catch (error) {
+                errors.push(error);
+            }
         }
+        if (errors.length > 0) throw errors[0];
     }
 
     /** Notify of a change that did not come from `setState`. */
@@ -1960,9 +1902,14 @@ export class Mirror<S extends SchemaType> {
         }
     }
 
-    /** `setState` is ignored while this is true, to prevent recursive updates. */
-    private get isBusy(): boolean {
-        return this.announcing || this.replica.isWriting;
+    /** `setState` is ignored if this returns true, to prevent recursive updates. */
+    private isBusy(): boolean {
+        if (!this.announcing && !this.replica.isWriting) return false;
+        console.warn(
+            "setState was ignored, because it was called while Mirror announces or writes a change. " +
+                "Call it after that, for example in queueMicrotask().",
+        );
+        return true;
     }
 
     /** Path resolver context for EphemeralPatchManager */
@@ -1997,6 +1944,11 @@ export class Mirror<S extends SchemaType> {
             this.ephemeralCtx,
         );
     }
+
+    /** Whether the state shows a default for `key` if the map lacks it. */
+    private hasDefault = (containerId: ContainerID, key: string): boolean =>
+        getFieldDefault(this.getContainerSchema(containerId), key) !==
+        undefined;
 
     private withSuppressedLocalEphemeralEvents<T>(callback: () => T): T {
         this.suppressLocalEphemeralEvents += 1;
@@ -2046,7 +1998,7 @@ export class Mirror<S extends SchemaType> {
             if (!this.ephemeralManager?.hasLocalPatches) return false;
             tx.write(() => {
                 this.withSuppressedLocalEphemeralEvents(() =>
-                    this.ephemeralManager?.finalize(this.doc),
+                    this.ephemeralManager?.finalize(this.doc, this.hasDefault),
                 );
             });
             // Patches may be gone even if nothing was written to the doc.
@@ -2057,7 +2009,8 @@ export class Mirror<S extends SchemaType> {
     }
 
     /**
-     * Clean up resources
+     * Stop following the doc and the ephemeralStore, and drop all subscribers.
+     * Ephemeral values that are not finalized yet are not written to the doc.
      */
     dispose() {
         // Clean up ephemeral resources
@@ -2120,11 +2073,7 @@ export class Mirror<S extends SchemaType> {
         if (infer?.mergeableMapChildContainers) {
             this.updateTopLevelContainer(insertedContainer, value);
         } else {
-            this.initializeContainer(insertedContainer, schema, value);
-        }
-        // Stamp $cid for child maps directly on the provided value (pending state)
-        if (insertedContainer.kind() === "Map") {
-            this.stampCid(value, insertedContainer.id);
+            this.initializeContainer(insertedContainer, value);
         }
         return insertedContainer;
     }
@@ -2162,158 +2111,12 @@ export class Mirror<S extends SchemaType> {
     }
 
     /**
-     * Once a container has been created, and attached to its parent
-     *
-     * We initialize the inner values using the schema that we previously registered.
+     * Fill a container that was just attached to its parent and registered. A
+     * value that does not fit, such as null for an optional map, leaves it empty.
      */
-    private initializeContainer(
-        container: Container,
-        schema: ContainerSchemaType | undefined,
-        value: unknown,
-    ) {
-        const kind = container.kind();
-        if (kind === "Map") {
-            const map = container as LoroMap;
-            if (!isObject(value)) {
-                return;
-            }
-            const mapSchema = schema?.type === "loro-map" ? schema : undefined;
-            const baseInfer = this.getInferOptionsForContainer(map.id);
-            for (const [key, val] of Object.entries(value)) {
-                // Skip injected CID field
-                if (key === CID_KEY) continue;
-                // Skip undefined values - treat them as non-existent fields
-                if (val === undefined) continue;
-                if (mapSchema) {
-                    const fieldSchema = getMapFieldSchema(mapSchema, key);
-
-                    if (fieldSchema?.type === "any") {
-                        const infer = this.getInferOptionsForChild(
-                            map.id,
-                            fieldSchema,
-                        );
-                        const ct = tryInferContainerType(val, infer);
-                        if (ct) {
-                            this.insertContainerIntoMap(
-                                map,
-                                undefined,
-                                key,
-                                val,
-                                infer,
-                            );
-                        } else {
-                            map.set(key, val);
-                        }
-                        continue;
-                    }
-
-                    if (fieldSchema && isContainerSchema(fieldSchema)) {
-                        const ct = schemaToContainerType(fieldSchema);
-                        if (ct && isValueOfContainerType(ct, val)) {
-                            this.insertContainerIntoMap(
-                                map,
-                                fieldSchema,
-                                key,
-                                val,
-                            );
-                        } else {
-                            // Schema says container but value doesn't match - fall back to primitive
-                            map.set(key, applyEncode(fieldSchema, val));
-                        }
-                        continue;
-                    }
-
-                    // Primitive schema - encode value before storing
-                    map.set(key, applyEncode(fieldSchema, val));
-                    continue;
-                }
-
-                const ct = tryInferContainerType(val, baseInfer);
-                if (ct) {
-                    this.insertContainerIntoMap(
-                        map,
-                        undefined,
-                        key,
-                        val,
-                        baseInfer,
-                    );
-                } else {
-                    map.set(key, val);
-                }
-            }
-        } else if (kind === "List" || kind === "MovableList") {
-            const list = container as LoroList | LoroMovableList;
-            if (!Array.isArray(value)) {
-                return;
-            }
-
-            const itemSchema = (
-                schema as LoroListSchema<SchemaType> | undefined
-            )?.itemSchema;
-
-            const baseInfer = this.getInferOptionsForContainer(list.id);
-            const isListItemContainer = isContainerSchema(itemSchema);
-
-            for (let i = 0; i < value.length; i++) {
-                const item = value[i];
-
-                if (itemSchema?.type === "any") {
-                    const infer =
-                        applySchemaToInferOptions(itemSchema, baseInfer) ||
-                        baseInfer;
-                    const ct = tryInferContainerType(item, infer);
-                    if (ct) {
-                        this.insertContainerIntoList(
-                            list,
-                            undefined,
-                            i,
-                            item,
-                            infer,
-                        );
-                    } else {
-                        list.insert(i, item);
-                    }
-                    continue;
-                }
-
-                if (isListItemContainer) {
-                    const ct = schemaToContainerType(itemSchema);
-                    if (ct && isValueOfContainerType(ct, item)) {
-                        this.insertContainerIntoList(list, itemSchema, i, item);
-                    } else {
-                        list.insert(i, applyEncode(itemSchema, item));
-                    }
-                    continue;
-                }
-
-                if (!itemSchema) {
-                    const ct = tryInferContainerType(item, baseInfer);
-                    if (ct) {
-                        this.insertContainerIntoList(
-                            list,
-                            undefined,
-                            i,
-                            item,
-                            baseInfer,
-                        );
-                    } else {
-                        list.insert(i, item);
-                    }
-                    continue;
-                }
-
-                list.insert(i, applyEncode(itemSchema, item));
-            }
-        } else if (kind === "Text") {
-            const text = container as LoroText;
-            if (typeof value === "string") {
-                text.update(value);
-            }
-        } else if (kind === "Tree") {
-            const tree = container as LoroTree;
-            this.updateTreeContainer(tree, value);
-        } else {
-            throw new Error(`Unknown container kind: ${kind}`);
+    private initializeContainer(container: Container, value: unknown) {
+        if (isValueOfContainerType(container.kind(), value)) {
+            this.updateTopLevelContainer(container, value);
         }
     }
 
@@ -2403,11 +2206,7 @@ export class Mirror<S extends SchemaType> {
 
         this.registerContainerHandle(insertedContainer, schema);
 
-        this.initializeContainer(insertedContainer, schema, value);
-        // Stamp $cid for list item maps directly on the provided value (pending state)
-        if (insertedContainer.kind() === "Map") {
-            this.stampCid(value, insertedContainer.id);
-        }
+        this.initializeContainer(insertedContainer, value);
         return insertedContainer;
     }
 
@@ -2481,11 +2280,6 @@ export class Mirror<S extends SchemaType> {
 
         // Schema for this container (optional)
         const schema = this.getContainerSchema(map.id);
-
-        // Stamp $cid on the pending value
-        if (schema && isObject(value)) {
-            defineCidProperty(value, map.id);
-        }
 
         // Get current keys
         const currentKeys = new Set(map.keys());
@@ -2591,7 +2385,7 @@ export class Mirror<S extends SchemaType> {
         value: string | number | boolean | null,
         options?: Pick<SetStateOptions, "finalizeTimeout" | "tags">,
     ): void {
-        if (this.isBusy) return;
+        if (this.isBusy()) return;
         if (!this.ephemeralManager) {
             throw new Error("patchEphemeral requires an ephemeralStore");
         }
@@ -2617,21 +2411,31 @@ export class Mirror<S extends SchemaType> {
         }
     }
 
-    /** Write to the EphemeralStore; returns whether anything changed. */
+    /**
+     * Write to the EphemeralStore, and drop what `docChanges`, which are in the
+     * doc already, replaced there. Returns whether anything changed.
+     */
     private writeEphemeral(
         changes: EphemeralEligibleChange[],
         finalizeTimeout: number | undefined,
+        docChanges: Change[] = [],
     ): boolean {
         const manager = this.ephemeralManager;
-        if (!manager || changes.length === 0) return false;
-        const deltas = this.withSuppressedLocalEphemeralEvents(() =>
-            manager.writeChanges(changes),
+        if (!manager) return false;
+        const [dropped, written] = this.withSuppressedLocalEphemeralEvents(
+            () => [
+                manager.dropReplaced(docChanges, this.doc),
+                manager.writeChanges(changes),
+            ],
         );
+        const deltas = [...dropped, ...written];
         if (deltas.length === 0) return false;
         // Schedule debounced finalization
-        manager.scheduleFinalizeAfter(finalizeTimeout, () => {
-            this.finalizeEphemeralPatches();
-        });
+        if (written.length > 0) {
+            manager.scheduleFinalizeAfter(finalizeTimeout, () => {
+                this.finalizeEphemeralPatches();
+            });
+        }
         this.state = this.applyEphemeralDeltas(deltas);
         return true;
     }
@@ -2706,11 +2510,12 @@ export class Mirror<S extends SchemaType> {
             | Partial<InferInputType<S>>,
         options?: SetStateOptions,
     ): void {
-        if (this.isBusy) return;
+        if (this.isBusy()) return;
 
         this.replica.transact((tx) => {
             const newState = this.computeNextState(updater);
 
+            const docChanges: Change[] = [];
             const ephemeralChanges: EphemeralEligibleChange[] = [];
             tx.write(() => {
                 // Diff against the composed state (not the replica's) so that
@@ -2724,21 +2529,40 @@ export class Mirror<S extends SchemaType> {
                     this.options?.inferOptions,
                 );
                 const manager = this.ephemeralManager;
-                if (!manager) {
-                    this.applyChangesToLoro(changes, newState);
-                    return stripUndefined(newState);
-                }
-                const loroChanges: Change[] = [];
                 for (const change of changes) {
-                    if (manager.isEligible(change, this.doc)) {
+                    if (manager?.isEligible(change, this.doc)) {
                         ephemeralChanges.push(change);
                     } else {
-                        loroChanges.push(change);
+                        docChanges.push(change);
                     }
                 }
-                this.applyChangesToLoro(loroChanges, newState);
+                this.applyChangesToLoro(docChanges);
+                const isMemoryUnchanged =
+                    manager && !this.hasIgnoreChanges(newState);
+                // Then the commit says all there is to know.
+                if (isMemoryUnchanged) return undefined;
+
+                const bound = stripUndefined(
+                    bindContainerIds(
+                        this.doc,
+                        this.state,
+                        newState,
+                        this.schema,
+                    ),
+                );
+                if (!manager) return bound;
+                // `bound` contains ephemeral values, so only take the values
+                // that are not in the doc from it.
+                return reuseUnchanged(
+                    this.replica.state,
+                    this.readDocState(bound),
+                );
             }, toCommitOptions(options));
-            this.writeEphemeral(ephemeralChanges, options?.finalizeTimeout);
+            this.writeEphemeral(
+                ephemeralChanges,
+                options?.finalizeTimeout,
+                docChanges,
+            );
 
             if (this.options.checkStateConsistency && !this.ephemeralManager) {
                 this.checkStateConsistency();
@@ -2749,6 +2573,45 @@ export class Mirror<S extends SchemaType> {
             UpdateSource.MIRROR,
             normalizeTags(options?.tags),
         );
+    }
+
+    /** Whether any `schema.Ignore()` value may differ from the current state. */
+    private hasIgnoreChanges(newState: InferType<S>): boolean {
+        if (this.ignoredRootKeys.size === 0 && !this.hasNestedIgnoreFields) {
+            return false;
+        }
+        const isChanged = (
+            value: unknown,
+            old: unknown,
+            schema: SchemaType | undefined,
+        ): boolean => {
+            if (value === old || !schema) return false;
+            if (schema.type === "ignore") return true;
+            if (isLoroTreeSchema(schema)) {
+                if (!Array.isArray(value)) return false;
+                return value.some((node: MirrorStateObject, i) => {
+                    const oldNode = (old as MirrorStateObject[] | undefined)?.[
+                        i
+                    ];
+                    return (
+                        isChanged(
+                            node.data,
+                            oldNode?.data,
+                            schema.nodeSchema,
+                        ) || isChanged(node.children, oldNode?.children, schema)
+                    );
+                });
+            }
+            if (!value || typeof value !== "object") return false;
+            const before = (old ?? {}) as Record<string, unknown>;
+            const after = value as Record<string, unknown>;
+            return [
+                ...new Set([...Object.keys(before), ...Object.keys(after)]),
+            ].some((key) =>
+                isChanged(after[key], before[key], getChildSchema(schema, key)),
+            );
+        };
+        return isChanged(newState, this.state, this.schema);
     }
 
     /** Compute and validate the state a `setState` call asks for. */
@@ -2767,7 +2630,16 @@ export class Mirror<S extends SchemaType> {
                               state: InferType<S>,
                           ) => InferType<S> | void
                       )(draft as InferType<S>);
-                      if (res && res !== (draft as unknown)) {
+                      if (isPromiseLike(res)) {
+                          // It goes on with a draft that is revoked by then.
+                          res.then(undefined, () => {});
+                          throw new Error(
+                              "The updater passed to setState must not be async. Await first, then call setState.",
+                          );
+                      }
+                      // Anything else is the value of an expression, such as
+                      // the new length in `s => s.list.push(item)`.
+                      if (isObject(res) && res !== (draft as unknown)) {
                           return res as unknown as typeof draft;
                       }
                   })
@@ -2785,7 +2657,7 @@ export class Mirror<S extends SchemaType> {
         if (this.options.validateUpdates) {
             const validation =
                 this.schema &&
-                validateSchema(this.schema, newState, {
+                validate(this.schema, newState, this.state, {
                     ignoreUnknownProperties:
                         this.options.ignoreUnknownProperties,
                 });
@@ -2797,7 +2669,32 @@ export class Mirror<S extends SchemaType> {
             }
         }
 
-        return newState;
+        // Loro only rejects these once part of the update has been written.
+        assertStorable(newState, this.state, this.schema);
+
+        return this.emptyRemovedRoots(newState);
+    }
+
+    /** Roots of a LoroDoc always exist, so removing one means to empty it. */
+    private emptyRemovedRoots(newState: InferType<S>): InferType<S> {
+        const old = this.state as Record<string, unknown>;
+        const next = { ...(newState as Record<string, unknown>) };
+        let isChanged = false;
+        for (const key of new Set([
+            ...Object.keys(old),
+            ...Object.keys(next),
+        ])) {
+            if (this.ignoredRootKeys.has(key)) continue;
+            if (next[key] !== undefined && next[key] !== null) continue;
+            const value = old[key];
+            if (value === undefined || value === null) {
+                if (next[key] !== null) continue;
+                delete next[key];
+            } else if (Array.isArray(value)) next[key] = [];
+            else next[key] = typeof value === "string" ? "" : {};
+            isChanged = true;
+        }
+        return isChanged ? (next as InferType<S>) : newState;
     }
 
     checkStateConsistency() {
@@ -2851,6 +2748,7 @@ export class Mirror<S extends SchemaType> {
                 : undefined;
             defineCidProperty(obj, c.id);
             for (const k of m.keys()) {
+                if (isReservedKey(k)) continue;
                 const v = m.get(k);
                 if (isContainer(v)) {
                     if (childRegistrationContext) {
@@ -2868,10 +2766,13 @@ export class Mirror<S extends SchemaType> {
                 } else {
                     // Decode primitive values using field schema
                     const fieldSchema = getChildSchema(schema, k);
-                    obj[k] = applyDecode(fieldSchema, v) as MirrorState;
+                    obj[k] = applyDecode(
+                        fieldSchema,
+                        restorePrototypes(v),
+                    ) as MirrorState;
                 }
             }
-            return obj;
+            return Object.assign(obj, getMissingFields(obj, schema));
         } else if (kind === "List" || kind === "MovableList") {
             const arr: MirrorState[] = [];
             const l = c as unknown as LoroList | LoroMovableList;
@@ -2898,7 +2799,12 @@ export class Mirror<S extends SchemaType> {
                     arr.push(this.containerToMirrorState(v, options));
                 } else {
                     // Decode primitive items using item schema
-                    arr.push(applyDecode(itemSchema, v) as MirrorState);
+                    arr.push(
+                        applyDecode(
+                            itemSchema,
+                            restorePrototypes(v),
+                        ) as MirrorState,
+                    );
                 }
             }
             return arr;
@@ -2910,60 +2816,53 @@ export class Mirror<S extends SchemaType> {
             if (options.registerContainers) {
                 this.registerNestedContainers(c);
             }
-            // Normalize via toJSON first
             const normalized = normalizeTreeJsonForMirror(t.toJSON());
-            // Optionally inject $cid per node.data using an id->cid map from live nodes
-            const schema = this.getContainerSchema(t.id);
-            const withCid = schema && isLoroTreeSchema(schema);
-            if (withCid) {
-                const idToCid = new Map<string, string>();
-                // Best-effort: collect from runtime nodes if API available
-                const tMaybe = t as unknown as { getNodes?: () => unknown[] };
-                const nodes: unknown[] = tMaybe.getNodes?.() ?? [];
-                for (const raw of nodes) {
-                    try {
-                        const n = raw as { id?: unknown; data?: unknown };
-                        const id = typeof n.id === "string" ? n.id : undefined;
-                        let dataId: string | undefined;
-                        if (n.data && typeof n.data === "object") {
-                            const d = n.data as { id?: unknown };
-                            dataId =
-                                typeof d.id === "string" ? d.id : undefined;
-                        }
-                        if (id && dataId) idToCid.set(id, dataId);
-                    } catch {
-                        // ignore
-                    }
-                }
-                const stamp = (arr: unknown[]) => {
-                    for (const node of arr) {
-                        const n = node as {
-                            id: unknown;
-                            data?: unknown;
-                            children?: unknown;
-                        };
-                        const cid =
-                            typeof n.id === "string"
-                                ? idToCid.get(n.id)
-                                : undefined;
-                        if (cid) {
-                            if (!n.data || typeof n.data !== "object") {
-                                (n as { data: Record<string, unknown> }).data =
-                                    {};
-                            }
-                            defineCidProperty(n.data, cid as ContainerID);
-                        }
-                        if (Array.isArray(n.children))
-                            stamp(n.children as unknown[]);
+            if (isLoroTreeSchema(schema)) {
+                const dataById = new Map<string, LoroMap>(
+                    t.getNodes().map((node) => [node.id, node.data]),
+                );
+                const complete = (nodes: typeof normalized) => {
+                    for (const node of nodes) {
+                        node.data = this.readTreeNodeData(
+                            node.data,
+                            dataById.get(node.id),
+                            schema.nodeSchema,
+                            options,
+                        );
+                        complete(node.children);
                     }
                 };
-                stamp(normalized);
-                decodeNestedJsonValues(normalized, schema);
+                complete(normalized);
             }
             return normalized as unknown as MirrorState;
         }
         // Fallback
         return c.toJSON();
+    }
+
+    /** Complete the JSON of a tree node's data with `$cid` and decoded values. */
+    private readTreeNodeData(
+        json: Record<string, unknown>,
+        map: LoroMap | undefined,
+        schema: SchemaType,
+        options: RootSnapshotOptions,
+    ): Record<string, unknown> {
+        if (!map) return json;
+        // JSON leaves out the ids of nested maps. Read the container instead,
+        // but only if there may be any, since that is slower.
+        const isNested = Object.values(json).some(
+            (value) => value && typeof value === "object",
+        );
+        if (isNested) {
+            return this.containerToMirrorState(
+                map,
+                options,
+            ) as MirrorStateObject;
+        }
+        delete json[CID_KEY];
+        defineCidProperty(json, map.id);
+        decodeNestedJsonValues(json, schema);
+        return Object.assign(json, getMissingFields(json, schema));
     }
 
     /**
@@ -2982,7 +2881,8 @@ export class Mirror<S extends SchemaType> {
             this.schema?.type === "schema" ? this.schema.definition : undefined;
         const shapes = normalizeInitialShapeShallow(previous);
         for (const key of Object.keys(shapes)) {
-            if (key in snapshot || (declared && !(key in declared))) continue;
+            if (Object.hasOwn(snapshot, key)) continue;
+            if (declared && !Object.hasOwn(declared, key)) continue;
             snapshot[key] = shapes[key];
         }
         if (this.hasNestedIgnoreFields) {
@@ -2993,7 +2893,8 @@ export class Mirror<S extends SchemaType> {
 
     /**
      * Copy nested Ignore values between two states. Maps are matched by
-     * container id, because list positions may have shifted in between.
+     * container id, because list positions may have shifted in between. This
+     * modifies `to`, but none of the maps that it shares with `from`.
      */
     private carryNestedIgnoreValues(from: unknown, to: unknown) {
         const previousById = new Map<unknown, Record<string, unknown>>();
@@ -3009,8 +2910,8 @@ export class Mirror<S extends SchemaType> {
                 ...Object.keys(memory),
             ])) {
                 if (getChildSchema(schema, key)?.type !== "ignore") continue;
-                if (key in memory) map[key] = memory[key];
-                else delete map[key];
+                if (!Object.hasOwn(memory, key)) delete map[key];
+                else if (map[key] !== memory[key]) map[key] = memory[key];
             }
         });
     }
@@ -3038,7 +2939,7 @@ export class Mirror<S extends SchemaType> {
             const fieldSchema = rootSchema.definition[key];
             // Preserve Ignore fields from previous state — they are memory-only
             if ((fieldSchema as { type: string }).type === "ignore") {
-                if (prevState && key in prevState) {
+                if (prevState && Object.hasOwn(prevState, key)) {
                     root[key] = prevState[key];
                 }
                 continue;
@@ -3067,7 +2968,8 @@ export class Mirror<S extends SchemaType> {
                     container,
                     options,
                 ) as unknown[];
-                if (!Array.isArray(arr) || arr.length === 0) continue;
+                const isOptional = fieldSchema.options.required === false;
+                if (arr.length === 0 && isOptional) continue;
                 root[key] = arr;
             } else {
                 root[key] = this.containerToMirrorState(container, options);
@@ -3083,6 +2985,7 @@ export class Mirror<S extends SchemaType> {
             // root key -> container id without descending into their values.
             const shallowDocState = this.doc.getShallowValue();
             for (const [key, containerId] of Object.entries(shallowDocState)) {
+                if (isReservedKey(key)) continue;
                 if (
                     Object.prototype.hasOwnProperty.call(
                         rootSchema.definition,
@@ -3116,11 +3019,6 @@ export class Mirror<S extends SchemaType> {
             schema: schemaType,
             registered: true,
         });
-    }
-
-    private stampCid(target: unknown, cid: ContainerID) {
-        if (!isObject(target)) return;
-        defineCidProperty(target, cid);
     }
 
     private getInferOptionsForContainer(containerId: ContainerID | "") {
@@ -3201,6 +3099,7 @@ export function toNormalizedJson(doc: LoroDoc): unknown {
     // back to wasm, so `cid:`-prefixed strings stay strings.
     const root: Record<string, unknown> = {};
     for (const [key, id] of Object.entries(doc.getShallowValue())) {
+        if (isReservedKey(key)) continue;
         const container = doc.getContainerById(id);
         if (!container) {
             throw new Error(`ContainerID not found: ${id}`);
@@ -3222,11 +3121,11 @@ function normalizeContainerForJson(c: Container): unknown {
         const m = c as LoroMap;
         const obj: Record<string, unknown> = {};
         for (const key of m.keys()) {
-            if (key === CID_KEY) continue;
+            if (isReservedKey(key)) continue;
             const child = m.get(key);
             obj[key] = isContainer(child)
                 ? normalizeContainerForJson(child)
-                : child;
+                : restorePrototypes(child);
         }
         defineCidProperty(obj, m.id);
         return obj;
@@ -3237,7 +3136,9 @@ function normalizeContainerForJson(c: Container): unknown {
         for (let i = 0; i < l.length; i++) {
             const item = l.get(i);
             arr.push(
-                isContainer(item) ? normalizeContainerForJson(item) : item,
+                isContainer(item)
+                    ? normalizeContainerForJson(item)
+                    : restorePrototypes(item),
             );
         }
         return arr;
@@ -3271,7 +3172,7 @@ function normalizeInitialShapeShallow(
 }
 
 function normalizeTreeJsonForMirror(input: unknown) {
-    return normalizeTreeJson(input, {
+    return normalizeTreeJson(restorePrototypes(input), {
         isTreeData: isObject,
         createEmptyData: () => ({}),
     });
@@ -3288,10 +3189,12 @@ function mergeInitialIntoBaseWithSchema(
     rootSchema: RootSchemaType<Record<string, ContainerSchemaType>>,
 ) {
     for (const [k, initVal] of Object.entries(init)) {
-        const fieldSchema = rootSchema.definition[k];
+        const fieldSchema = getOwn(rootSchema.definition, k) as
+            | ContainerSchemaType
+            | undefined;
         if (!fieldSchema) {
             // Unknown field at root: hint shape only
-            if (!(k in base)) {
+            if (!Object.hasOwn(base, k)) {
                 if (Array.isArray(initVal)) base[k] = [];
                 else if (typeof initVal === "string") base[k] = "";
                 else if (isObject(initVal)) base[k] = {};
@@ -3306,7 +3209,7 @@ function mergeInitialIntoBaseWithSchema(
         }
         if (t === "loro-map") {
             // Ensure object
-            if (!(k in base) || !isObject(base[k])) base[k] = {};
+            if (!Object.hasOwn(base, k) || !isObject(base[k])) base[k] = {};
             const nestedBase = base[k] as Record<string, unknown>;
             const nestedInit: Record<string, unknown> = isObject(initVal)
                 ? initVal
@@ -3331,15 +3234,15 @@ function mergeInitialIntoBaseWithSchema(
             continue;
         }
         if (t === "loro-list" || t === "loro-movable-list") {
-            if (!(k in base)) base[k] = [];
+            if (!Object.hasOwn(base, k)) base[k] = [];
             continue;
         }
         if (t === "loro-text") {
-            if (!(k in base)) base[k] = "";
+            if (!Object.hasOwn(base, k)) base[k] = "";
             continue;
         }
         if (t === "string" || t === "number" || t === "boolean") {
-            if (!(k in base)) base[k] = initVal;
+            if (!Object.hasOwn(base, k)) base[k] = initVal;
             continue;
         }
     }

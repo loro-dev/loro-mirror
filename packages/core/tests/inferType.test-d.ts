@@ -442,3 +442,39 @@ describe("infer type", () => {
         >();
     });
 });
+
+describe("optional fields in updates", () => {
+    const item = schema.LoroMap({
+        id: schema.String(),
+        note: schema.String({ required: false }),
+        tags: schema.LoroList(schema.String(), undefined, { required: false }),
+        at: schema.String({ required: false }).transform(stringDateTransform),
+    });
+    type Item = InferInputType<typeof item>;
+
+    test("can be left out", () => {
+        expectTypeOf<{ id: string }>().toMatchTypeOf<Item>();
+        expectTypeOf<InferType<typeof item>>().toMatchTypeOf<Item>();
+        // @ts-expect-error - a required field cannot
+        expectTypeOf<{ note: string }>().toMatchTypeOf<Item>();
+    });
+
+    test("are read as before", () => {
+        expectTypeOf<Item["id"]>().toEqualTypeOf<string>();
+        expectTypeOf<Item["note"]>().toEqualTypeOf<string | undefined>();
+        expectTypeOf<Item["tags"]>().toEqualTypeOf<string[] | undefined>();
+        expectTypeOf<Item["at"]>().toEqualTypeOf<Date | undefined>();
+    });
+
+    test("can be left out in a draft and in nested values", () => {
+        const root = schema({
+            list: schema.LoroList(item),
+            tree: schema.LoroTree(item),
+        });
+        type Root = InferInputType<typeof root>;
+        expectTypeOf<{
+            list: { id: string }[];
+            tree: { id: string; data: { id: string }; children: [] }[];
+        }>().toMatchTypeOf<Root>();
+    });
+});

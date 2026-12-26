@@ -8,6 +8,7 @@
 import {
     ContainerID,
     EphemeralStore,
+    isContainer,
     LoroDoc,
     LoroMap,
 } from "loro-crdt";
@@ -17,6 +18,7 @@ type EphemeralValue = Parameters<EphemeralStore["set"]>[1];
 import type { Change } from "./mirror.js";
 import { CID_KEY } from "../constants.js";
 import { DebounceTimer } from "./debounce-timer.js";
+import { getOwn, isReservedKey } from "./utils.js";
 
 /**
  * A Change that has been validated as eligible for ephemeral storage.
@@ -42,6 +44,9 @@ export interface PathResolverContext {
 }
 
 type EphemeralPatch = Record<string, unknown>;
+
+/** Whether the state shows a default for a key that the map lacks. */
+type HasDefault = (containerId: ContainerID, key: string) => boolean;
 
 interface StoreEventShape {
     by: "local" | "import" | "timeout";
@@ -101,6 +106,8 @@ export class EphemeralPatchManager {
     /**
      * Check if a change is eligible for ephemeral storage.
      * Must be a primitive value change on an existing Map key.
+     * A default that the state shows does not make a key exist, so the first value
+     * of a field is always stored in the doc.
      * Acts as a type guard — narrowing to {@link EphemeralEligibleChange}.
      */
     isEligible(change: Change, doc: LoroDoc): change is EphemeralEligibleChange {
@@ -167,6 +174,76 @@ export class EphemeralPatchManager {
     }
 
     /**
+     * Drop the values that changes just written to the doc replace: those of a
+     * key that was deleted or set, and those of every map below it. Otherwise
+     * they would cover the new values, now or once the key exists again.
+     */
+    dropReplaced(
+        changes: readonly Change[],
+        doc: LoroDoc,
+    ): EphemeralPatchDelta[] {
+        if (this.patches.size === 0 || changes.length === 0) return [];
+
+        const keysByMap = new Map<ContainerID, Set<string>>();
+        const newContainers = new Set<ContainerID>();
+        for (const change of changes) {
+            if (!change.container || !("key" in change)) continue;
+            if (typeof change.key !== "string") continue;
+            const keys = keysByMap.get(change.container) ?? new Set();
+            keysByMap.set(change.container, keys.add(change.key));
+            // A mergeable container has the same id when it is created again.
+            if (change.kind !== "insert-container") continue;
+            const parent = doc.getContainerById(change.container);
+            if (parent?.kind() !== "Map") continue;
+            const child = (parent as LoroMap).get(change.key);
+            if (isContainer(child)) newContainers.add(child.id);
+        }
+        const isReplaced = (id: ContainerID): boolean => {
+            let container = doc.getContainerById(id);
+            if (container?.kind() !== "Map") return false;
+            if ((container as LoroMap).isDeleted()) return true;
+            while (container) {
+                if (newContainers.has(container.id)) return true;
+                container = container.parent();
+            }
+            return false;
+        };
+
+        const deltas: EphemeralPatchDelta[] = [];
+        for (const [containerId, previous] of this.patches) {
+            const keys = keysByMap.get(containerId);
+            const isWholePatch = isReplaced(containerId);
+            const next: EphemeralPatch = {};
+            const local = this.localValues.get(containerId);
+            for (const [key, value] of Object.entries(previous)) {
+                if (isWholePatch || keys?.has(key)) {
+                    if (local) delete local[key];
+                } else {
+                    next[key] = value;
+                }
+            }
+            if (local && Object.keys(local).length === 0) {
+                this.localValues.delete(containerId);
+            }
+            const remaining = Object.keys(next).length;
+            if (remaining === Object.keys(previous).length) continue;
+            if (remaining === 0) {
+                this.patches.delete(containerId);
+                this.store.delete(containerId);
+            } else {
+                this.patches.set(containerId, next);
+                this.store.set(containerId, next as EphemeralValue);
+            }
+            deltas.push({
+                containerId,
+                previous,
+                next: remaining === 0 ? undefined : { ...next },
+            });
+        }
+        return deltas;
+    }
+
+    /**
      * Compose state by overlaying all ephemeral patches on top of base state.
      * Returns the base unchanged if no patches exist.
      */
@@ -224,7 +301,8 @@ export class EphemeralPatchManager {
 
             const updates: Array<[string, unknown]> = [];
             for (const key of keys) {
-                if (!(key in baseTarget)) continue;
+                if (isReservedKey(key)) continue;
+                if (!Object.hasOwn(baseTarget, key)) continue;
                 const hasPatchValue =
                     next && Object.prototype.hasOwnProperty.call(next, key);
                 const desiredValue =
@@ -258,10 +336,11 @@ export class EphemeralPatchManager {
     /**
      * Finalize: write local ephemeral values to LoroDoc and drop their patches.
      * Only writes values that still match what we last wrote (not overwritten by remote).
-     * Values for maps that have been deleted from the doc are dropped.
+     * Values for maps and keys that have been deleted from the doc are dropped,
+     * unless the state still shows the key because it has a default.
      * The caller commits. Returns true if values were written to the doc.
      */
-    finalize(doc: LoroDoc): boolean {
+    finalize(doc: LoroDoc, hasDefault?: HasDefault): boolean {
         if (this.localValues.size === 0) return false;
 
         this.clearTimer();
@@ -280,7 +359,11 @@ export class EphemeralPatchManager {
             // Loro rejects writes to a deleted map, and there is nothing left to
             // edit. Its patch is still cleaned up below.
             if (!map.isDeleted()) {
+                const keys = new Set(map.keys());
                 for (const [key, localValue] of Object.entries(localFields)) {
+                    if (!keys.has(key) && !hasDefault?.(containerId, key)) {
+                        continue;
+                    }
                     const ephemeralValue = currentPatch?.[key];
                     if (ephemeralValue === localValue) {
                         map.set(key, localValue);
@@ -430,7 +513,7 @@ export class EphemeralPatchManager {
             if (!target || typeof target !== "object") {
                 return undefined;
             }
-            target = (target as Record<string | number | symbol, unknown>)[segment];
+            target = getOwn(target, segment);
         }
         if (!target || typeof target !== "object") {
             return undefined;

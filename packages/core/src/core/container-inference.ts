@@ -19,6 +19,8 @@ export function isPlainObjectValue(
         !Array.isArray(value) &&
         !(value instanceof Date) &&
         !(value instanceof RegExp) &&
+        // Loro stores binary data as a plain value.
+        !ArrayBuffer.isView(value) &&
         typeof value !== "function"
     );
 }

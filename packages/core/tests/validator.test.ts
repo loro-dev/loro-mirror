@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LoroDoc } from "loro-crdt";
 import { Mirror } from "../src/core/mirror.js";
 import { schema, validateSchema } from "../src/schema/index.js";
-import * as schemaModule from "../src/schema/index.js";
 
 describe("schema validator caching", () => {
     let doc: LoroDoc;
@@ -27,7 +26,6 @@ describe("schema validator caching", () => {
     });
 
     it("reuses validations for unchanged state objects across setState calls", () => {
-        const validateSpy = vi.spyOn(schemaModule, "validateSchema");
         const originalValidate = metaSchema.options.validate;
         const metaValidateSpy = vi.fn(() => true);
         (
@@ -42,7 +40,6 @@ describe("schema validator caching", () => {
                 schema: schemaDefinition,
             });
 
-            validateSpy.mockClear();
             metaValidateSpy.mockClear();
 
             mirror.setState((state) => ({
@@ -52,15 +49,12 @@ describe("schema validator caching", () => {
 
             expect(metaValidateSpy.mock.calls.length).toBeGreaterThan(0);
 
-            validateSpy.mockClear();
             metaValidateSpy.mockClear();
 
             mirror.setState((state) => state);
 
-            expect(validateSpy.mock.calls.length).toBe(1);
             expect(metaValidateSpy).not.toHaveBeenCalled();
 
-            validateSpy.mockClear();
             metaValidateSpy.mockClear();
 
             mirror.setState((state) => ({
@@ -69,9 +63,7 @@ describe("schema validator caching", () => {
             }));
 
             expect(metaValidateSpy.mock.calls.length).toBe(1);
-            expect(validateSpy.mock.calls.length).toBe(1);
         } finally {
-            validateSpy.mockRestore();
             metaSchema.options.validate = originalValidate;
         }
     });

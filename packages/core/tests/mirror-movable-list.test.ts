@@ -535,16 +535,14 @@ describe("MovableList", () => {
         } as any);
     });
 
-    it("movable list throws on duplicate ids in new state", () => {
-        const { mirror } = initTestMirror();
-        expect(() => {
-            mirror.setState({
-                list: [
-                    { id: "X", text: "1" },
-                    { id: "X", text: "2" },
-                ],
-            });
-        }).toThrow();
+    it("movable list keeps items with duplicate ids in new state", () => {
+        const { mirror, doc } = initTestMirror();
+        const list = [
+            { id: "X", text: "1" },
+            { id: "X", text: "2" },
+        ];
+        mirror.setState({ list });
+        expect(doc.toJSON().list).toEqual(list);
     });
 
     it("movable list fuzz: large shuffles preserve container ids and text", async () => {

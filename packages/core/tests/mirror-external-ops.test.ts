@@ -81,7 +81,7 @@ describe("external doc operations around setState", () => {
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
     });
 
-    it("recovers when a write fails after reaching the doc in part", () => {
+    it("undoes a write that fails after reaching the doc in part", () => {
         const doc = createDoc();
         const mirror = new Mirror({
             doc,
@@ -106,15 +106,14 @@ describe("external doc operations around setState", () => {
             });
         }).toThrow("write failed");
         expect(doc.toJSON()).toMatchObject({
-            items: ["a", "b", "c"],
-            rows: [{}],
+            items: ["a", "b"],
+            rows: [],
         });
         mirror.setState((s) => {
             s.items.splice(s.items.indexOf("b"), 1);
-            s.rows.pop();
         });
-        expect(doc.toJSON()).toMatchObject({ items: ["a", "c"], rows: [] });
-        expect(mirror.getState()).toEqual({ items: ["a", "c"], rows: [] });
+        expect(doc.toJSON()).toMatchObject({ items: ["a"], rows: [] });
+        expect(mirror.getState()).toEqual({ items: ["a"], rows: [] });
     });
 
     it("announces external operations before and separately from its own", () => {
