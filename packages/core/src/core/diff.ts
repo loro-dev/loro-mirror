@@ -32,6 +32,7 @@ import { treeNodeDataId } from "./container-ids.js";
 
 export { longestIncreasingSubsequence };
 
+import type { AssignedFields } from "./draft-assignments.js";
 import {
     containerIdToContainerType,
     getRootContainerByType,
@@ -83,6 +84,7 @@ export function diffContainer(
     containerId: ContainerID | "",
     schema: SchemaType | undefined,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     const effectiveInferOptions = applySchemaToInferOptions(schema, inferOptions);
     const stateAndSchema = { oldState, newState, schema };
@@ -106,6 +108,7 @@ export function diffContainer(
             containerId,
             stateAndSchema.schema,
             effectiveInferOptions,
+            assigned,
         );
     }
 
@@ -128,6 +131,7 @@ export function diffContainer(
                 containerId,
                 mapSchema,
                 effectiveInferOptions,
+                assigned,
             );
         }
         case "List": {
@@ -149,6 +153,7 @@ export function diffContainer(
                     listSchema,
                     idSelector,
                     effectiveInferOptions,
+                    assigned,
                 );
             }
 
@@ -159,6 +164,7 @@ export function diffContainer(
                 containerId,
                 listSchema,
                 effectiveInferOptions,
+                assigned,
             );
         }
         case "MovableList": {
@@ -182,6 +188,7 @@ export function diffContainer(
                     movableSchema,
                     idSelector,
                     effectiveInferOptions,
+                    assigned,
                 );
             }
 
@@ -192,6 +199,7 @@ export function diffContainer(
                 containerId,
                 movableSchema,
                 effectiveInferOptions,
+                assigned,
             );
         }
         case "Text": {
@@ -218,6 +226,7 @@ export function diffContainer(
                 containerId,
                 treeSchema,
                 effectiveInferOptions,
+                assigned,
             );
         }
         default:
@@ -264,6 +273,7 @@ export function diffTree(
     containerId: ContainerID,
     schema: LoroTreeSchema<Record<string, SchemaType>> | undefined,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     if (oldState === newState) return [];
 
@@ -325,6 +335,7 @@ export function diffTree(
                 treeNodeDataId(id as TreeID),
                 schema?.nodeSchema,
                 inferOptions,
+                assigned,
             ),
         );
     }
@@ -361,6 +372,7 @@ export function diffMovableList<S extends ArrayLike>(
         | undefined,
     idSelector: IdSelector<unknown>,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     const changes: Change[] = [];
     if (oldList === newList) return changes;
@@ -466,9 +478,12 @@ export function diffMovableList<S extends ArrayLike>(
         if (oldIndex === undefined) continue;
         const oldItem = oldState[oldIndex];
         if (oldItem === newItem) continue;
-        if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
+        // Equal maps may differ in what the updater assigned.
+        const isEqual = valuesEqual(itemSchema, oldItem, newItem, "deep-equality");
+        if (isEqual && !assigned?.size) continue;
 
         const currentItem = movableList.get(start + oldIndex);
+        if (isEqual && !isContainer(currentItem)) continue;
         if (canContinueIn(currentItem, oldItem, newItem)) {
             const nested = diffContainer(
                 doc,
@@ -477,6 +492,7 @@ export function diffMovableList<S extends ArrayLike>(
                 currentItem.id,
                 itemSchema,
                 inferOptions,
+                assigned,
             );
             changes.push(...nested);
         } else {
@@ -518,6 +534,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
     schema: LoroListSchema<SchemaType> | undefined,
     idSelector: IdSelector<unknown>,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     const changes: Change[] = [];
     if (oldList === newList) return changes;
@@ -580,9 +597,12 @@ export function diffListWithIdSelector<S extends ArrayLike>(
         const oldItem = oldState[oldIndex];
         const newItem = newState[newIndex];
         if (oldItem === newItem) continue;
-        if (valuesEqual(itemSchema, oldItem, newItem, "deep-equality")) continue;
+        // Equal maps may differ in what the updater assigned.
+        const isEqual = valuesEqual(itemSchema, oldItem, newItem, "deep-equality");
+        if (isEqual && !assigned?.size) continue;
 
         const itemOnLoro = list.get(start + oldIndex);
+        if (isEqual && !isContainer(itemOnLoro)) continue;
         if (canContinueIn(itemOnLoro, oldItem, newItem)) {
             changes.push(
                 ...diffContainer(
@@ -592,6 +612,7 @@ export function diffListWithIdSelector<S extends ArrayLike>(
                     itemOnLoro.id,
                     itemSchema,
                     inferOptions,
+                    assigned,
                 ),
             );
         } else {
@@ -642,6 +663,7 @@ export function diffList<S extends ArrayLike>(
     containerId: ContainerID,
     schema: LoroListSchema<SchemaType> | undefined,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     if (oldState === newState) {
         return [];
@@ -691,6 +713,7 @@ export function diffList<S extends ArrayLike>(
                 itemOnLoro.id,
                 itemSchema,
                 inferOptions,
+                assigned,
             );
             changes.push(...nestedChanges);
         } else {
@@ -761,6 +784,7 @@ export function diffMovableListByIndex(
     containerId: ContainerID,
     schema: LoroMovableListSchema<SchemaType> | undefined,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     /**
      * Index-based fallback for MovableList diffs.
@@ -817,6 +841,7 @@ export function diffMovableListByIndex(
             schema,
             cidSelector,
             inferOptions,
+            assigned,
         );
     }
 
@@ -890,16 +915,36 @@ export function diffMovableListByIndex(
 
     const singleMove = tryDetectSingleMove(oldState, newState);
     if (singleMove) {
-        return [
+        const { from, to } = singleMove;
+        const moved: Change[] = [
             {
                 container: containerId,
-                key: singleMove.from,
+                key: from,
                 value: undefined,
                 kind: "move",
-                fromIndex: singleMove.from,
-                toIndex: singleMove.to,
+                fromIndex: from,
+                toIndex: to,
             },
         ];
+        const oldOrder = [...oldState];
+        oldOrder.splice(to, 0, ...oldOrder.splice(from, 1));
+        for (const [i, item] of newState.entries()) {
+            // Then both have the same `$cid`.
+            const id = item !== oldOrder[i] && cidSelector(item);
+            if (!id) continue;
+            moved.push(
+                ...diffContainer(
+                    doc,
+                    oldOrder[i],
+                    item,
+                    id as ContainerID,
+                    schema?.itemSchema,
+                    inferOptions,
+                    assigned,
+                ),
+            );
+        }
+        return moved;
     }
 
     const changes: Change[] = [];
@@ -949,6 +994,7 @@ export function diffMovableListByIndex(
                     itemOnLoro.id,
                     itemSchema,
                     inferOptions,
+                    assigned,
                 ),
             );
             continue;
@@ -1021,18 +1067,24 @@ export function diffMap<S extends ObjectLike>(
         | RootSchemaType<Record<string, ContainerSchemaType>>
         | undefined,
     inferOptions?: InferContainerOptions,
+    assigned?: AssignedFields,
 ): Change[] {
     const changes: Change[] = [];
-    // The state shows defaults for fields that the doc lacks. Editing a draft must
-    // not write those, but an object assigned to a map that is still empty is
-    // meant to initialize it, so store all that it says.
+    // The state shows defaults for fields that the doc lacks. They are only written
+    // if the updater assigned them, or an object to a map that is still empty: that
+    // is meant to initialize it, so store all that it says. To write them, treat
+    // them as new.
     const isAssigned = CID_KEY in oldState && !(CID_KEY in newState);
     const isInitializing =
         isAssigned && !!containerId && isEmptyMap(doc, containerId);
-    const oldStateObj = (isInitializing ? {} : oldState) as Record<
-        string,
-        unknown
-    >;
+    const assignedKeys = assigned?.get(oldState);
+    const oldStateObj: Record<string, unknown> = isInitializing
+        ? {}
+        : assignedKeys
+          ? Object.fromEntries(
+                Object.entries(oldState).filter(([key]) => !assignedKeys.has(key)),
+            )
+          : oldState;
     const newStateObj = newState as Record<string, unknown>;
     // Without a schema, the value alone does not tell whether a root is a list,
     // a movable list or a tree, but the doc does if the root already exists.
@@ -1185,6 +1237,7 @@ export function diffMap<S extends ObjectLike>(
                             container.id,
                             childSchema,
                             inferOptions,
+                            assigned,
                         ),
                     );
                     continue;
@@ -1217,6 +1270,7 @@ export function diffMap<S extends ObjectLike>(
                             child.id,
                             childSchema,
                             inferOptions,
+                            assigned,
                         ),
                     );
                 }

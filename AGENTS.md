@@ -91,7 +91,10 @@ without committing, and from inside listeners. When changing it or `Mirror`:
 - The state shows schema defaults for required fields the doc lacks
   (`missing-fields.ts`). Every way a map enters the state must add them: reading,
   events (`completeMap`) and writing (`bindContainerIds`). Never write them to
-  the doc unless the user assigns an object to a map that is empty there.
+  the doc unless the user assigns an object to a map that is empty there, or
+  assigns the field in a draft. Immer does not report the latter if the value is
+  equal, so `trackAssignments` (`draft-assignments.ts`) wraps the draft. Its
+  wrappers must behave like the draft itself.
 - Peers can write any key. Skip `isReservedKey` keys wherever a map is read or
   an event path is followed, and look up keys with `getOwn`, never with `in` or
   through the prototype: `state["__proto__"]` is `Object.prototype`.

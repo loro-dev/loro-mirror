@@ -169,8 +169,8 @@ Reserved key `$cid`:
 The state shows these defaults for fields that the doc lacks, for example because the doc is empty or was written with an older schema. Fields with `required: false` and no `defaultValue` stay absent.
 
 - Defaults are not written to the doc when it is read or when other fields change, so they cannot overwrite what a peer sets concurrently. `doc.toJSON()` therefore lacks them.
-- Setting a field in a draft to the default it already shows changes nothing, so it is not written either.
-- Assigning a new object to a map that is still empty in the doc stores every field you give, including those equal to a default: `mirror.setState({ settings: { theme: "light" } })`.
+- Assigning a field in a draft writes it, even if the value equals the default that it already shows: `mirror.setState((s) => { s.settings.theme = "light" })`.
+- Assigning a new object to a map that is still empty in the doc stores every field you give, including those equal to a default: `mirror.setState({ settings: { theme: "light" } })`. If the map is not empty, fields that equal a default the doc lacks are not written, because they may come from `{ ...state.settings }`.
 - A nested map that only exists as a default has no `$cid` until something is written to it.
 
 ### What `setState` does with unusual input

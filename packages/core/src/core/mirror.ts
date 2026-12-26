@@ -79,6 +79,11 @@ import {
     reuseUnchanged,
 } from "./utils.js";
 import { diffContainer, diffTree } from "./diff.js";
+import {
+    type AssignedFields,
+    trackAssignments,
+    unwrapDraft,
+} from "./draft-assignments.js";
 import { bindContainerIds } from "./container-ids.js";
 import { findChangedRange, getItemSet } from "./list-pairing.js";
 import { getFieldDefault, getMissingFields } from "./missing-fields.js";
@@ -2514,7 +2519,7 @@ export class Mirror<S extends SchemaType> {
         if (this.isBusy()) return;
 
         this.replica.transact((tx) => {
-            const newState = this.computeNextState(updater);
+            const { newState, assigned } = this.computeNextState(updater);
 
             const docChanges: Change[] = [];
             const ephemeralChanges: EphemeralEligibleChange[] = [];
@@ -2528,6 +2533,7 @@ export class Mirror<S extends SchemaType> {
                     "",
                     this.schema,
                     this.options?.inferOptions,
+                    assigned,
                 );
                 const manager = this.ephemeralManager;
                 for (const change of changes) {
@@ -2619,16 +2625,26 @@ export class Mirror<S extends SchemaType> {
             | ((state: InferType<S>) => InferType<S> | InferInputType<S> | void)
             | ((state: Readonly<InferInputType<S>>) => InferInputType<S>)
             | Partial<InferInputType<S>>,
-    ): InferType<S> {
+    ): { newState: InferType<S>; assigned: AssignedFields | undefined } {
+        let assigned: AssignedFields | undefined;
         // Calculate new state; support mutative or return-based updater via Immer
         const newState =
             typeof updater === "function"
                 ? produce<InferType<S>>(this.state, (draft) => {
-                      const res = (
+                      const tracking =
+                          this.schema &&
+                          trackAssignments(
+                              draft as InferType<S> & object,
+                              this.schema,
+                              this.doc,
+                          );
+                      assigned = tracking?.assigned;
+                      const returned = (
                           updater as (
                               state: InferType<S>,
                           ) => InferType<S> | void
-                      )(draft as InferType<S>);
+                      )(tracking?.tracked ?? (draft as InferType<S>));
+                      const res = unwrapDraft(returned);
                       if (isPromiseLike(res)) {
                           // It goes on with a draft that is revoked by then.
                           res.then(undefined, () => {});
@@ -2671,7 +2687,7 @@ export class Mirror<S extends SchemaType> {
         // Loro only rejects these once part of the update has been written.
         assertStorable(newState, this.state, this.schema);
 
-        return this.emptyRemovedRoots(newState);
+        return { newState: this.emptyRemovedRoots(newState), assigned };
     }
 
     /** Roots of a LoroDoc always exist, so removing one means to empty it. */

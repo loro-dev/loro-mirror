@@ -674,6 +674,25 @@ describe("MovableList (inferred)", () => {
         ]);
     });
 
+    it("keeps edits of items when one item of a mixed list moves", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            inferOptions: { defaultMovableList: true },
+        });
+        mirror.setState({ l: ["p", { v: 1 }, { v: 2 }] } as never);
+        mirror.setState((s) => {
+            const list = (s as unknown as { l: { v: number }[] }).l;
+            const last = list.pop()!;
+            list.unshift(last);
+            last.v = 9;
+            list[2].v = 8;
+        });
+        const expected = { l: [{ v: 9 }, "p", { v: 8 }] };
+        expect(mirror.getState()).toEqual(expected);
+        expect(doc.toJSON()).toEqual(expected);
+    });
+
     it("diffMovableList emits a minimal move sequence for a pure rotation", () => {
         const doc = new LoroDoc();
         const containerId = doc.getMovableList("list").id;

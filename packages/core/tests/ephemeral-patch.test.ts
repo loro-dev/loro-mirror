@@ -93,8 +93,12 @@ function createSimpleSetup() {
     });
 
     // Push initial state to LoroDoc so Map keys exist
-    // (a draft would not record x and y, which equal the defaults in the state)
-    mirror.setState({ canvas: { x: 0, y: 0, width: 100, height: 100 } });
+    mirror.setState((s) => {
+        s.canvas.x = 0;
+        s.canvas.y = 0;
+        s.canvas.width = 100;
+        s.canvas.height = 100;
+    });
 
     return { doc, eph, mirror };
 }
@@ -938,7 +942,10 @@ describe("Debounce behavior", () => {
             },
         });
 
-        mirror.setState({ canvas: { x: 0, y: 0 } });
+        mirror.setState((s) => {
+            s.canvas.x = 0;
+            s.canvas.y = 0;
+        });
 
         mirror.setState(
             (s) => { s.canvas.x = 42; },
