@@ -77,3 +77,5 @@ without committing, and from inside listeners. When changing it or `Mirror`:
   included. Apply such paths to the state only inside `replica.view` or
   `transact`, where both are at the same version.
 - `DocReplicaHost.onChange` runs mid-operation and must not call user code.
+- Rereading the state must return unchanged parts as the same objects
+  (`reuseUnchanged`) and must not modify the previous state.

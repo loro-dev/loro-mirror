@@ -468,6 +468,59 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 }
 
 /**
+ * Return `next` with every part that is unchanged from `previous` replaced by
+ * the previous object, or `previous` itself if nothing changed. Modifies `next`,
+ * which the caller must own.
+ *
+ * Unlike `deepEqual`, this never treats two instances of a class as equal: a
+ * decoded value may keep its content where it cannot be compared.
+ */
+export function reuseUnchanged<T>(previous: T, next: T): T {
+    if (Object.is(previous, next)) return previous;
+    if (previous instanceof Date && next instanceof Date) {
+        return previous.getTime() === next.getTime() ? previous : next;
+    }
+    if (!isListOrRecord(previous) || !isListOrRecord(next)) return next;
+    if (Array.isArray(previous) !== Array.isArray(next)) return next;
+    if (previous[CID_KEY] !== next[CID_KEY]) return next;
+
+    const counterpartOf = Array.isArray(previous)
+        ? matchListItems(previous)
+        : (key: string) => previous[key];
+    const keys = Object.keys(next);
+    let unchanged = keys.length === Object.keys(previous).length;
+    for (const key of keys) {
+        const value = reuseUnchanged(counterpartOf(key, next[key]), next[key]);
+        if (value !== next[key]) (next as Record<string, unknown>)[key] = value;
+        unchanged &&=
+            Object.prototype.hasOwnProperty.call(previous, key) &&
+            Object.is(previous[key], value);
+    }
+    return unchanged ? previous : next;
+}
+
+/** Find an item's predecessor by container or tree node id, else by index. */
+function matchListItems(previous: unknown[]) {
+    const idOf = (item: unknown) =>
+        isListOrRecord(item) ? (item[CID_KEY] ?? item.id) : undefined;
+    let byId: Map<unknown, unknown> | undefined;
+    return (index: string, item: unknown) => {
+        const id = idOf(item);
+        const samePosition = previous[Number(index)];
+        if (id === undefined || idOf(samePosition) === id) return samePosition;
+        byId ??= new Map(previous.map((old) => [idOf(old), old]));
+        return byId.get(id);
+    };
+}
+
+function isListOrRecord(value: unknown): value is Record<string, unknown> {
+    if (Array.isArray(value)) return true;
+    if (!value || typeof value !== "object") return false;
+    const prototype: unknown = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+/**
  * Recursively compare the `$cid` markers of two state trees.
  *
  * `deepEqual` only walks enumerable keys, so it cannot see `$cid` (which is stamped as a

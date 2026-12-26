@@ -3,6 +3,7 @@ import { EphemeralStore, LoroDoc, LoroList, LoroMap } from "loro-crdt";
 import {
     Mirror,
     schema,
+    type SchemaType,
     toNormalizedJson,
     UpdateSource,
 } from "../src/index.js";
@@ -35,6 +36,20 @@ function mulberry32(seed: number) {
         t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
+}
+
+/** Runs `edit` uncommitted between two steps, which forces a reread. */
+function rereadAfter<S extends SchemaType>(
+    doc: LoroDoc,
+    mirror: Mirror<S>,
+    edit: () => void,
+) {
+    const stop = mirror.subscribe(() => {
+        stop();
+        edit();
+    });
+    doc.getMap("meta").set("x", 1);
+    mirror.setState({});
 }
 
 /** Both sides must equal the literal, so neither can drift with the other. */
@@ -382,6 +397,84 @@ describe("reentrancy", () => {
             rows: [{ id: "b", local: "B2" }],
             n: { x: 1 },
         });
+    });
+});
+
+describe("rereading the state", () => {
+    it("keeps unchanged objects, also when their position shifts", () => {
+        const doc = new LoroDoc();
+        const rows = doc.getList("rows");
+        for (const id of ["a", "b", "c"]) {
+            const row = rows.insertContainer(rows.length, new LoroMap());
+            row.set("id", id);
+            row.setContainer("tags", new LoroList()).push(id);
+        }
+        const node = doc.getTree("tree").createNode();
+        node.data.set("x", 1);
+        doc.commit();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                rows: schema.LoroList(
+                    schema.LoroMap({
+                        id: schema.String(),
+                        tags: schema.LoroList(schema.String()),
+                    }),
+                ),
+                tree: schema.LoroTree(schema.LoroMap({ x: schema.Number() })),
+                meta: schema.LoroMap({ x: schema.Number() }),
+            }),
+        });
+        const before = mirror.getState();
+        rereadAfter(doc, mirror, () => {
+            rows.delete(0, 1);
+            (rows.get(1) as LoroMap).set("id", "c2");
+            doc.getTree("tree").createNode(undefined, 0).data.set("x", 2);
+        });
+        const after = mirror.getState();
+        expect(after).toEqual({
+            rows: [
+                { id: "b", tags: ["b"] },
+                { id: "c2", tags: ["c"] },
+            ],
+            tree: [
+                expect.objectContaining({ data: { x: 2 } }),
+                expect.objectContaining({ data: { x: 1 } }),
+            ],
+            meta: { x: 1 },
+        });
+        expect(after.rows[0]).toBe(before.rows[1]);
+        expect(after.rows[1].tags).toBe(before.rows[2].tags);
+        expect(after.tree?.[1]).toBe(before.tree?.[0]);
+        mirror.checkStateConsistency();
+    });
+
+    it("notices changes to decoded values without enumerable fields", () => {
+        class Opaque {
+            #value: number;
+            constructor(value: number) {
+                this.#value = value;
+            }
+            get value() {
+                return this.#value;
+            }
+        }
+        const doc = createDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                meta: schema.LoroMap({
+                    x: schema.Number().transform({
+                        decode: (n: number) => new Opaque(n),
+                        encode: (o: Opaque) => o.value,
+                    }),
+                }),
+            }),
+        });
+        rereadAfter(doc, mirror, () => {
+            doc.getMap("meta").set("x", 2);
+        });
+        expect(mirror.getState().meta.x?.value).toBe(2);
     });
 });
 

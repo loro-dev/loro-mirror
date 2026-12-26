@@ -77,6 +77,7 @@ import {
     decodeNestedJsonValues,
     safeStringify,
     cidsEqual,
+    reuseUnchanged,
 } from "./utils.js";
 import { diffContainer, diffTree } from "./diff.js";
 import { CID_KEY } from "../constants.js";
@@ -583,10 +584,11 @@ export class Mirror<S extends SchemaType> {
         // Subscribes to the root doc for global updates
         this.replica = new DocReplica(this.doc, this.state, {
             read: (previous) => {
-                const next = this.readDocState(previous);
-                return deepEqual(previous, next) && cidsEqual(previous, next)
-                    ? undefined
-                    : next;
+                const next = reuseUnchanged(
+                    previous,
+                    this.readDocState(previous),
+                );
+                return next === previous ? undefined : next;
             },
             applyEvent: (previous, event) =>
                 this.applyLoroEvent(previous, event),

@@ -5,6 +5,7 @@ import {
     setPathValue,
     isObject,
     cidsEqual,
+    reuseUnchanged,
     hardenCidDescriptors,
     stripUndefined,
     defineCidProperty,
@@ -363,5 +364,25 @@ describe("Utility Functions", () => {
             setPathValue(obj, [], { b: 2 });
             expect(obj).toEqual({ a: 1 });
         });
+    });
+});
+
+describe("reuseUnchanged", () => {
+    it.each([
+        ["a removed key", { a: 1, b: undefined }, { a: 1 }],
+        ["a renamed key", { a: undefined }, { b: undefined }],
+        ["a removed item", [1, 2], [1]],
+        ["an array in place of an object", {}, []],
+        ["a changed Date", { d: new Date(1) }, { d: new Date(2) }],
+    ])("does not reuse a parent with %s", (_name, previous, next) => {
+        expect(reuseUnchanged<unknown>(previous, next)).toBe(next);
+    });
+
+    it("does not reuse an equal map that is another container", () => {
+        const previous = { x: 1 };
+        const next = { x: 1 };
+        defineCidProperty(previous, "cid:1@1:Map" as ContainerID);
+        defineCidProperty(next, "cid:2@1:Map" as ContainerID);
+        expect(reuseUnchanged(previous, next)).toBe(next);
     });
 });
