@@ -1,6 +1,7 @@
 import { getCid } from "./utils.js";
 
 type List = readonly unknown[];
+type IdSelector = (item: unknown) => unknown;
 
 /**
  * How to turn one list into another. Apply it in the order of the fields: each
@@ -42,7 +43,7 @@ export function planList(
     newItems: List,
     options: {
         canMove: boolean;
-        idSelector?: (item: unknown) => string | undefined;
+        idSelector?: IdSelector;
         /** Whether two items at either end of the list are the same. */
         isEqual?: (oldItem: unknown, newItem: unknown) => boolean;
     },
@@ -56,8 +57,7 @@ export function planList(
     const pairs = pairItems(
         oldItems.slice(start, oldEnd),
         newItems.slice(start, newEnd),
-        idSelector ?? ((item) => item),
-        !idSelector,
+        idSelector,
     );
 
     // Leave as many items as possible where they are.
@@ -140,12 +140,12 @@ export function getItemSet(list: List): ReadonlySet<unknown> {
 }
 
 /** For every new index, the old index of the item that it continues, if any. */
-function pairItems(
+export function pairItems(
     oldItems: List,
     newItems: List,
-    keyOf: (item: unknown) => unknown,
-    pairRest: boolean,
+    idSelector?: IdSelector,
 ): (number | undefined)[] {
+    const keyOf = idSelector ?? ((item) => item);
     // Common for a list that was rebuilt from new objects: every item is where
     // it was. The general way gives the same result, but is slower.
     const isInPlace = (item: unknown, i: number) => {
@@ -184,7 +184,7 @@ function pairItems(
             if (oldIndex !== undefined) pair(oldIndex, i);
         }
     }
-    if (pairRest) {
+    if (!idSelector) {
         const rest = [...unpairedOld];
         for (let i = 0, next = 0; i < pairs.length; i++) {
             if (next === rest.length) break;

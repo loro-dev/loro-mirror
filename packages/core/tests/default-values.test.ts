@@ -281,3 +281,28 @@ describe("getDefaultValue", () => {
         });
     });
 });
+
+it("keeps the default of a transformed field as it is when a sibling changes", () => {
+    const url = schema
+        .String({ defaultValue: new URL("https://example.org/") as never })
+        .transform({
+            decode: (value) => new URL(value),
+            encode: (value: URL) => value.href,
+        });
+    const doc = new LoroDoc();
+    doc.getList("rows").insertContainer(0, new LoroMap()).set("id", "A");
+    doc.commit();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            rows: schema.LoroList(schema.LoroMap({ id: schema.String(), url })),
+        }),
+    });
+    mirror.setState((s) => {
+        s.rows[0].id = "B";
+    });
+    const shown: unknown = mirror.getState().rows[0].url;
+    expect(shown).toBeInstanceOf(URL);
+    expect(String(shown)).toBe("https://example.org/");
+    mirror.checkStateConsistency();
+});

@@ -11,6 +11,7 @@ import {
     applyDecode,
     applyEncode,
     containerIdToContainerType,
+    copyPlain,
     getOwn,
     hasTransform,
     isObject,
@@ -21,7 +22,13 @@ import {
 /** What to write for a value: the value itself, or a new container. */
 export type Stored =
     | { type?: undefined; value: unknown }
-    | (Content & { isMergeable: boolean });
+    | (Content & {
+          /**
+           * For a mergeable container, what it was made from. It has its old content if it
+           * is created again, which then has to be compared with this.
+           */
+          mergeable?: { value: unknown; slot: Slot };
+      });
 
 /**
  * All that a new container contains. Values are encoded already, so writing it runs no code
@@ -56,7 +63,12 @@ export class Slot {
         readonly schema: SchemaType | undefined,
         private readonly infer: InferContainerOptions = {},
         /** Whether a container here is created as a mergeable one, if in a map. */
-        readonly isMergeable = false,
+        private readonly isMergeable = false,
+        /**
+         * What a map here, or one that it is in, has as `defaultValue`. It counts for
+         * each field, so a field shows the same whether the map is in the doc or not.
+         */
+        private readonly givenDefaults: unknown = undefined,
     ) {}
 
     /** The slot of a map's field, or that of all items of a list. */
@@ -66,7 +78,7 @@ export class Slot {
         const at = this.isDeclared(key) ? key : undefined;
         let child = this.children.get(at);
         if (!child) {
-            child = this.createChild(getChildSchema(this.schema, key));
+            child = this.createChild(getChildSchema(this.schema, key), at);
             this.children.set(at, child);
         }
         return child;
@@ -144,8 +156,9 @@ export class Slot {
     store(value: unknown): Stored {
         const type = this.getContainerType(value);
         if (type) {
-            const { isMergeable } = this;
-            return { ...this.getContent(type, value), isMergeable };
+            const content = this.getContent(type, value);
+            if (!this.isMergeable) return content;
+            return { ...content, mergeable: { value, slot: this } };
         }
         const encoded = applyEncode(this.schema, value);
         if (hasTransform(this.schema)) {
@@ -185,7 +198,19 @@ export class Slot {
         }
         const field = this.schema.definition[key];
         // Ignore values only come from the application.
-        return field.type === "ignore" ? undefined : getDefaultValue(field);
+        if (field.type === "ignore") return undefined;
+        const given = getOwn(this.givenDefaults, key);
+        const value = given === undefined ? getDefaultValue(field) : given;
+        if (field.type !== "loro-map" || !isObject(value)) {
+            return given === undefined ? value : copyPlain(given);
+        }
+        const child = this.child(key);
+        const result: Record<string, unknown> = {};
+        for (const name of Object.keys(value)) {
+            if (!child.isDeclared(name)) result[name] = copyPlain(value[name]);
+        }
+        child.addDefaults(result);
+        return result;
     }
 
     /** Whether `map`, which is here, lacks a field that has a default. */
@@ -248,6 +273,16 @@ export class Slot {
         }
     }
 
+    /** What tells an item of a list, or a node of a tree, from others. */
+    get idSelector(): ((item: unknown) => unknown) | undefined {
+        const { schema } = this;
+        if (schema?.type === "loro-tree") return (node) => getOwn(node, "id");
+        return schema?.type === "loro-list" ||
+            schema?.type === "loro-movable-list"
+            ? schema.idSelector
+            : undefined;
+    }
+
     /** The type of the container that `value` is stored in, if it needs one. */
     getContainerType(value: unknown): ContainerType | undefined {
         const { schema, infer } = this;
@@ -275,8 +310,13 @@ export class Slot {
         return isText ? "Text" : undefined;
     }
 
-    private createChild(schema: SchemaType | undefined): Slot {
+    private createChild(schema: SchemaType | undefined, key?: string): Slot {
         const { infer } = this;
+        const given = key === undefined ? key : getOwn(this.givenDefaults, key);
+        const defaults =
+            schema?.type === "loro-map"
+                ? (given ?? schema.options.defaultValue)
+                : undefined;
         const declared =
             this.schema?.type === "loro-map"
                 ? this.schema.options.mergeableMapChildContainers
@@ -285,7 +325,7 @@ export class Slot {
             declared ?? infer.mergeableMapChildContainers ?? false;
         // Below a container with a schema, the global options apply.
         if (schema?.getContainerType()) {
-            return new Slot(schema, infer, isMergeable);
+            return new Slot(schema, infer, isMergeable, defaults);
         }
         const inherited = {
             ...infer,

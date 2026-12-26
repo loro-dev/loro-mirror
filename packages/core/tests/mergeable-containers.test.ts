@@ -4,6 +4,9 @@ import {
     LoroDoc,
     LoroList,
     LoroMap,
+    type LoroMovableList,
+    type LoroText,
+    type LoroTree,
     UndoManager,
 } from "loro-crdt";
 import { Mirror, schema } from "../src/index.js";
@@ -707,4 +710,131 @@ describe("mergeable map child containers", () => {
             expect(failures).toEqual([]);
         },
     );
+});
+
+describe("a deleted mergeable container that is set again", () => {
+    const row = schema.LoroMap({ id: schema.String(), x: schema.Number() });
+    const cases = {
+        map: {
+            slot: schema.LoroMap({ row, ui: schema.Ignore() }),
+            value: { row: { id: "i", x: 1 } },
+            edit: (slot: LoroMap) => {
+                (slot.get("row") as LoroMap).set("x", 2);
+            },
+            result: { row: { id: "i", x: 2 } },
+        },
+        list: {
+            slot: schema.LoroList(row),
+            value: [{ id: "i", x: 1 }],
+            edit: (slot: LoroList) => {
+                (slot.get(0) as LoroMap).set("x", 2);
+            },
+            result: [{ id: "i", x: 2 }],
+        },
+        "movable list": {
+            slot: schema.LoroMovableList(row, (item) => item.id),
+            value: [{ id: "i", x: 1 }],
+            edit: (slot: LoroMovableList) => {
+                (slot.get(0) as LoroMap).set("x", 2);
+            },
+            result: [{ id: "i", x: 2 }],
+        },
+        tree: {
+            slot: schema.LoroTree(row),
+            value: [{ id: "", data: { id: "i", x: 1 }, children: [] }],
+            edit: (slot: LoroTree) => {
+                slot.roots()[0].data.set("x", 2);
+            },
+            result: [
+                expect.objectContaining({ data: { id: "i", x: 2 } }) as object,
+            ],
+        },
+        text: {
+            slot: schema.LoroText(),
+            value: "ab",
+            edit: (slot: LoroText) => {
+                slot.insert(2, "c");
+            },
+            result: "abc",
+        },
+    };
+
+    const setup = (name: keyof typeof cases) => {
+        const { slot, value, edit, result } = cases[name];
+        const def = schema({
+            m: schema.LoroMap(
+                { slot: schema.Any() },
+                { mergeableMapChildContainers: true },
+            ),
+        });
+        // The cases differ in type, which only matters for what is passed below.
+        def.definition.m.definition.slot = slot as never;
+        const peers = [1, 2].map((id) => {
+            const doc = new LoroDoc();
+            doc.setPeerId(id);
+            return doc;
+        });
+        const [a, b] = peers;
+        const ma = new Mirror({ doc: a, schema: def });
+        ma.setState({ m: { slot: value } } as never);
+        b.import(a.export({ mode: "snapshot" }));
+        const mb = new Mirror({ doc: b, schema: def });
+        const remove = (mirror: typeof ma) => {
+            mirror.setState((s) => {
+                delete s.m.slot;
+            });
+        };
+        const editDirectly = (doc: LoroDoc) => {
+            edit(doc.getMap("m").get("slot") as never);
+            doc.commit();
+        };
+        return { a, b, ma, mb, remove, editDirectly, result };
+    };
+    const names = Object.keys(cases) as (keyof typeof cases)[];
+
+    it.each(names)("keeps what a peer edits in it: %s", (name) => {
+        const { a, b, ma, mb, remove, editDirectly, result } = setup(name);
+        const saved = ma.getState().m.slot;
+        remove(ma);
+        editDirectly(b);
+        ma.setState({ m: { slot: saved } });
+        expect(ma.getState().m.slot).toEqual(saved);
+        syncDocs(a, b);
+        for (const mirror of [ma, mb]) {
+            expect(mirror.getState().m.slot).toEqual(result);
+            mirror.checkStateConsistency();
+        }
+    });
+
+    it.each(names)("is not repeated if two peers do it: %s", (name) => {
+        const { a, b, ma, mb, remove } = setup(name);
+        const saved = [ma, mb].map((mirror) => mirror.getState().m.slot);
+        remove(ma);
+        syncDocs(a, b);
+        ma.setState({ m: { slot: saved[0] } });
+        mb.setState({ m: { slot: saved[1] } });
+        syncDocs(a, b);
+        expect(ma.getState().m.slot).toEqual(saved[0]);
+        expect(mb.getState().m.slot).toEqual(saved[0]);
+    });
+
+    it("keeps a field in the doc that the schema ignores", () => {
+        const { a, ma, remove } = setup("map");
+        (a.getMap("m").get("slot") as LoroMap).set("ui", "old client");
+        a.commit();
+        const saved = ma.getState().m.slot;
+        remove(ma);
+        ma.setState({ m: { slot: saved } });
+        expect(a.toJSON().m.slot.ui).toBe("old client");
+    });
+
+    it("contains only what is set, not what it contained before", () => {
+        const { a, ma, remove } = setup("list");
+        remove(ma);
+        ma.setState({ m: { slot: [{ id: "j", x: 5 }] } });
+        expect(a.toJSON().m.slot).toEqual([{ id: "j", x: 5 }]);
+        remove(ma);
+        ma.setState({ m: { slot: [] } });
+        expect(a.toJSON().m.slot).toEqual([]);
+    });
 });

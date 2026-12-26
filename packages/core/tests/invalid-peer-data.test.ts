@@ -143,3 +143,25 @@ it("a plain object is not taken for the item that its $cid names", () => {
     expect(mirror.getState().rows).toEqual([{ id: "B", n: 1 }]);
     expect(mirror.getState().rows[0].$cid).toBe(real.id);
 });
+
+it("writes to the declared root if a peer has one of another type with the name", () => {
+    const doc = new LoroDoc();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            r: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+        }),
+    });
+    const peer = new LoroDoc();
+    peer.getMovableList("r").insertContainer(0, new LoroMap()).set("x", 9);
+    doc.import(peer.export({ mode: "update" }));
+    mirror.setState({ r: [{ x: 1 }] });
+    const real = doc.getList("r").get(0) as LoroMap;
+    expect(mirror.getState().r[0].$cid).toBe(real.id);
+    expect(mirror.getContainerIds()).toContain(real.id);
+    mirror.setState((s) => {
+        s.r[0].x = 2;
+    });
+    expect(doc.getList("r").toJSON()).toEqual([{ x: 2 }]);
+    expect(doc.getMovableList("r").toJSON()).toEqual([{ x: 9 }]);
+});

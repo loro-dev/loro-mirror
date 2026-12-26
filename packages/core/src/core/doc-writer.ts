@@ -12,7 +12,7 @@ import {
     type TreeID,
 } from "loro-crdt";
 import type { Change, ListChange, TreeChange } from "./changes.js";
-import { planList } from "./list-plan.js";
+import { diffContents } from "./diff.js";
 import type { Content, Stored } from "./slot.js";
 import type { TreeCreateStep, TreeNodeRef } from "./tree-plan.js";
 
@@ -27,14 +27,14 @@ export function writeChanges(doc: LoroDoc, changes: readonly Change[]): void {
             container = doc.getContainerById(id);
         }
         if (!container) throw new Error(`Container not found: ${id}`);
-        writeChange(container, change);
+        writeChange(doc, container, change);
     }
 }
 
-function writeChange(container: Container, change: Change) {
+function writeChange(doc: LoroDoc, container: Container, change: Change) {
     switch (change.kind) {
         case "set":
-            setField(container as LoroMap, change.key, change.stored);
+            setField(doc, container as LoroMap, change.key, change.stored);
             break;
         case "delete": {
             // The state may show a default for a missing key.
@@ -43,47 +43,49 @@ function writeChange(container: Container, change: Change) {
             break;
         }
         case "list":
-            writeList(container as LoroList | LoroMovableList, change);
+            writeList(doc, container as LoroList | LoroMovableList, change);
             break;
         case "text":
             (container as LoroText).update(change.text);
             break;
         case "tree":
-            writeTree(container as LoroTree, change);
+            writeTree(doc, container as LoroTree, change);
     }
 }
 
-function setField(map: LoroMap, key: string, stored: Stored) {
+function setField(doc: LoroDoc, map: LoroMap, key: string, stored: Stored) {
     if (!stored.type) {
         map.set(key, stored.value);
-    } else if (stored.isMergeable) {
-        // This has its old content if it is created again.
-        fill(ensureMergeable(map, key, stored.type), stored, false);
+    } else if (stored.mergeable) {
+        const container = ensureMergeable(map, key, stored.type);
+        if (isEmpty(container)) {
+            fill(doc, container, stored);
+            return;
+        }
+        const { value, slot } = stored.mergeable;
+        writeChanges(doc, diffContents(doc, container, value, slot));
     } else {
-        fill(map.setContainer(key, createDetached(stored.type)), stored, true);
+        const container = map.setContainer(key, createDetached(stored.type));
+        fill(doc, container, stored);
     }
 }
 
-type ListSteps = Omit<ListChange, "kind" | "container">;
-
-function writeList(list: LoroList | LoroMovableList, change: ListSteps) {
+function writeList(
+    doc: LoroDoc,
+    list: LoroList | LoroMovableList,
+    change: ListChange,
+) {
     for (const index of change.deletions) list.delete(index, 1);
     for (const { from, to } of change.moves) {
         (list as LoroMovableList).move(from, to);
     }
-    const insert = (index: number, stored: Stored) => {
-        if (!stored.type) {
-            list.insert(index, stored.value);
-            return;
-        }
-        const container = createDetached(stored.type);
-        fill(list.insertContainer(index, container), stored, true);
-    };
-    for (const { index, stored } of change.insertions) insert(index, stored);
+    for (const { index, stored } of change.insertions) {
+        insertItem(doc, list, index, stored);
+    }
     for (const { index, stored } of change.replacements) {
         if (list.kind() === "List") {
             list.delete(index, 1);
-            insert(index, stored);
+            insertItem(doc, list, index, stored);
             continue;
         }
         const movable = list as LoroMovableList;
@@ -92,11 +94,29 @@ function writeList(list: LoroList | LoroMovableList, change: ListSteps) {
             continue;
         }
         const container = createDetached(stored.type);
-        fill(movable.setContainer(index, container), stored, true);
+        fill(doc, movable.setContainer(index, container), stored);
     }
 }
 
-function writeTree(tree: LoroTree, { steps, newData }: TreeChange) {
+function insertItem(
+    doc: LoroDoc,
+    list: LoroList | LoroMovableList,
+    index: number,
+    stored: Stored,
+) {
+    if (!stored.type) {
+        list.insert(index, stored.value);
+        return;
+    }
+    const container = createDetached(stored.type);
+    fill(doc, list.insertContainer(index, container), stored);
+}
+
+function writeTree(
+    doc: LoroDoc,
+    tree: LoroTree,
+    { steps, newData }: TreeChange,
+) {
     // Loro assigns the id of a new node when it is created.
     const idByStep = new Map<TreeCreateStep, TreeID>();
     const resolve = (ref: TreeNodeRef | undefined): TreeID | undefined => {
@@ -114,57 +134,50 @@ function writeTree(tree: LoroTree, { steps, newData }: TreeChange) {
             const node = tree.createNode(resolve(step.parent), step.index);
             idByStep.set(step, node.id);
             const data = newData.get(step);
-            if (data) fill(node.data, data, true);
+            if (data) fill(doc, node.data, data);
         }
     }
 }
 
-/** Make a container that has just been put in its place contain this and nothing else. */
-function fill(container: Container, content: Content, isNew: boolean) {
+/** Fill a container that is empty. */
+function fill(doc: LoroDoc, container: Container, content: Content) {
     switch (content.type) {
-        case "Map": {
-            const map = container as LoroMap;
-            const { fields } = content;
-            for (const key of isNew ? [] : map.keys()) {
-                if (!fields.has(key)) map.delete(key);
+        case "Map":
+            for (const [key, stored] of content.fields) {
+                setField(doc, container as LoroMap, key, stored);
             }
-            for (const [key, stored] of fields) setField(map, key, stored);
             break;
-        }
         case "List":
-        case "MovableList": {
-            const list = container as LoroList;
-            const { items } = content;
-            // Keep what is the same, so that peers who do this too do not repeat it.
-            const plan = planList(
-                isNew ? [] : list.toArray(),
-                items.map((item) => (item.type ? item : item.value)),
-                { canMove: false },
-            );
-            const store = (index: number) => ({ index, stored: items[index] });
-            writeList(list, {
-                deletions: plan.deletions,
-                moves: plan.moves,
-                insertions: plan.insertions.map((x) => store(x.newIndex)),
-                replacements: plan.updates.map((x) => store(x.newIndex)),
-            });
+        case "MovableList":
+            for (const [index, stored] of content.items.entries()) {
+                insertItem(doc, container as LoroList, index, stored);
+            }
             break;
-        }
         case "Text":
             (container as LoroText).update(content.text);
             break;
         case "Tree": {
             const tree = container as LoroTree;
-            for (const node of isNew ? [] : tree.roots()) tree.delete(node.id);
             const create = (nodes: typeof content.nodes, parent?: TreeID) => {
                 for (const { data, children } of nodes) {
                     const node = tree.createNode(parent);
-                    fill(node.data, data, true);
+                    fill(doc, node.data, data);
                     create(children, node.id);
                 }
             };
             create(content.nodes);
         }
+    }
+}
+
+function isEmpty(container: Container): boolean {
+    switch (container.kind()) {
+        case "Map":
+            return (container as LoroMap).size === 0;
+        case "Tree":
+            return (container as LoroTree).roots().length === 0;
+        default:
+            return (container as LoroText | LoroList).length === 0;
     }
 }
 

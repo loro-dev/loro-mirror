@@ -12,13 +12,14 @@ import {
 } from "loro-crdt";
 import { CID_KEY } from "../constants.js";
 import { findChangedRange, getItemSet } from "./list-plan.js";
-import type { Slot } from "./slot.js";
+import { getRootType, type Slot } from "./slot.js";
 import { childrenOf, matchTreeNodes, type TreeNodeInput } from "./tree-plan.js";
 import {
     containerIdToContainerType,
     defineCidProperty,
     getCid,
     getOwn,
+    getRootContainerByType,
     isObject,
 } from "./utils.js";
 
@@ -45,10 +46,9 @@ export function bindContainerIds<T>(
 ): T {
     if (next === previous || !isObject(next)) return next;
     const old = isObject(previous) ? previous : {};
-    const rootIds: Record<string, ContainerID> = doc.getShallowValue();
     return bindFields(next, old, root, (key) => {
-        const id = getOwn(rootIds, key) as ContainerID | undefined;
-        return id && doc.getContainerById(id);
+        const type = getRootType(doc, key, getOwn(next, key), root.child(key));
+        return type && getRootContainerByType(doc, key, type);
     }) as T;
 
     function bind(
@@ -109,7 +109,9 @@ export function bindContainerIds<T>(
                     // Nothing was stored, so this is what a new reader sees.
                     const shown = slot.getDefault(key);
                     if (!isObject(shown)) continue;
-                    bound = withIgnored(shown, child, childSlot);
+                    bound = childSlot.hasIgnored
+                        ? withIgnored(shown, child, childSlot)
+                        : shown;
                 } else if (!isContainer(container)) continue;
                 else
                     bound = bind(container, child, getOwn(old, key), childSlot);
@@ -269,9 +271,10 @@ function withIgnored(
     for (const key of isObject(value) ? Object.keys(value) : []) {
         const child = getOwn(value, key);
         const before = getOwn(shown, key);
-        if (slot.child(key).isIgnored) result[key] = child;
-        else if (isObject(before)) {
-            result[key] = withIgnored(before, child, slot.child(key));
+        const childSlot = slot.child(key);
+        if (childSlot.isIgnored) result[key] = child;
+        else if (childSlot.hasIgnored && isObject(before)) {
+            result[key] = withIgnored(before, child, childSlot);
         }
     }
     return result;

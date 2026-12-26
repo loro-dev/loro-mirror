@@ -333,3 +333,16 @@ export function getRootContainerByType(
         throw new Error();
     }
 }
+
+/** Copy arrays and plain objects, without undefined fields. Everything else, such as a Date, is shared. */
+export function copyPlain(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(copyPlain);
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
+        return value;
+    }
+    return Object.fromEntries(
+        Object.entries(value)
+            .filter(([, item]) => item !== undefined)
+            .map(([key, item]) => [key, copyPlain(item)]),
+    );
+}

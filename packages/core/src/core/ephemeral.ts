@@ -8,9 +8,16 @@ import {
 import type { Change, MapSet } from "./changes.js";
 import { DebounceTimer } from "./debounce-timer.js";
 import type { Uncover } from "./diff.js";
+import { pairItems } from "./list-plan.js";
 import type { Slot } from "./slot.js";
 import { StateEditor } from "./state-editor.js";
-import { getCid, getOwn, hasTransform, isObject } from "./utils.js";
+import {
+    defineCidProperty,
+    getCid,
+    getOwn,
+    hasTransform,
+    isObject,
+} from "./utils.js";
 
 /** Values by the key of the map in the doc that they cover. */
 type Patch = Record<string, unknown>;
@@ -186,7 +193,8 @@ export class EphemeralPatches {
      * Maps that are stored again, as those of a list are if they change their order, show
      * values that other peers gave them. It is not up to this peer to write these to the
      * doc, so this replaces them by what the doc has. `covered` is the covered version of
-     * `base`.
+     * `base`. Maps that were deleted before are not known anymore: a caller who saved one
+     * and stores it now stores it as it was shown.
      */
     createUncover(covered: object, base: object): Uncover | undefined {
         /** For every map, what the state shows and what the doc has instead. */
@@ -211,21 +219,22 @@ export class EphemeralPatches {
         const uncover: Uncover = (value, slot, old) => {
             if (slot.isIgnored || hasTransform(slot.schema)) return value;
             if (Array.isArray(value)) {
-                const isSameLength =
-                    Array.isArray(old) && old.length === value.length;
-                return value.map((item, i) =>
-                    uncover(
-                        item,
-                        slot.member(i),
-                        isSameLength ? old[i] : undefined,
-                    ),
-                );
+                const before: unknown[] = Array.isArray(old) ? old : [];
+                const pairs = pairItems(before, value, slot.idSelector);
+                return value.map((item, i) => {
+                    const pair = pairs[i];
+                    const oldItem = pair === undefined ? pair : before[pair];
+                    return uncover(item, slot.member(i), oldItem);
+                });
             }
             if (!isObject(value)) return value;
             // A copy that the caller made has no id.
             const id = getCid(value) ?? getCid(old);
             const patch = id && foreign.get(id);
             const result: Patch = {};
+            // If this gets back into a mergeable container, items are matched by id.
+            const ownId = getCid(value);
+            if (ownId) defineCidProperty(result, ownId);
             for (const [key, child] of Object.entries(value)) {
                 const isForeign =
                     patch &&

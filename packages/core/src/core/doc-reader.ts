@@ -154,6 +154,8 @@ export function listContainers(doc: LoroDoc, root: Slot): ContainerID[] {
         }
     }
     for (const [key, id] of Object.entries(doc.getShallowValue())) {
+        // Another root with the same name may be the one listed here.
+        if (root.child(key).schema) continue;
         const container = doc.getContainerById(id);
         if (container) visit(container, root.child(key));
     }

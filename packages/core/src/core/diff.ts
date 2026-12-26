@@ -1,4 +1,5 @@
 import {
+    type Container,
     type ContainerID,
     isContainer,
     type LoroDoc,
@@ -54,6 +55,18 @@ export function diffState(
     return differ.changes;
 }
 
+/** Find the changes that make a mergeable container contain `value` and nothing else. */
+export function diffContents(
+    doc: LoroDoc,
+    container: Container,
+    value: unknown,
+    slot: Slot,
+): Change[] {
+    const differ = new Differ(doc);
+    differ.diffContents(container, value, slot);
+    return differ.changes;
+}
+
 class Differ {
     readonly changes: Change[] = [];
 
@@ -82,12 +95,14 @@ class Differ {
             }
             const container = getRootContainerByType(this.doc, key, type);
             if (!this.diffInside(container, getOwn(old, key), value, slot)) {
-                const current = readContainer(container, slot, {
-                    addDefaults: false,
-                });
-                this.diffInside(container, current, value, slot);
+                this.diffContents(container, value, slot);
             }
         }
+    }
+
+    diffContents(container: Container, value: unknown, slot: Slot) {
+        const current = readContainer(container, slot, { addDefaults: false });
+        this.diffInside(container, current, value, slot);
     }
 
     /**
@@ -228,22 +243,26 @@ class Differ {
     ): MapValue | undefined {
         const assignedKeys = this.usage?.assigned.get(old);
         const result: MapValue = {};
+        const unchanged: string[] = [];
         for (const [key, value] of Object.entries(next as MapValue)) {
             if (value === undefined || slot.isOutsideDoc(key)) continue;
             const before = getOwn(old, key);
-            // The map as a whole may have other defaults than its fields. The state shows
-            // those of the fields as soon as the map exists.
-            const isImplied =
-                value === before && deepEqual(value, slot.getDefault(key));
             if (assignedKeys?.has(key)) result[key] = value;
-            else if (isImplied) continue;
-            else if (value !== before && this.isEditedDefault(before, value)) {
+            else if (value === before) unchanged.push(key);
+            else if (this.isEditedDefault(before, value)) {
                 const child = slot.child(key);
                 const edited = this.getEditedFields(before, value, child);
                 if (edited) result[key] = edited;
             } else result[key] = value;
         }
-        return Object.keys(result).length > 0 ? result : undefined;
+        if (Object.keys(result).length === 0) return undefined;
+        // The state keeps showing the others, except for keys that the schema does not
+        // declare: once the map exists, only the doc tells which of them there are.
+        for (const key of unchanged) {
+            if (slot.getDefault(key) === undefined)
+                result[key] = getOwn(old, key);
+        }
+        return result;
     }
 
     /**
@@ -282,15 +301,10 @@ class Differ {
         slot: Slot,
     ) {
         if (old === next) return;
-        const { schema } = slot;
         const item = slot.child();
         const plan = planList(old, next, {
             canMove: list.kind() === "MovableList",
-            idSelector:
-                schema?.type === "loro-list" ||
-                schema?.type === "loro-movable-list"
-                    ? schema.idSelector
-                    : undefined,
+            idSelector: slot.idSelector,
             isEqual: hasTransform(item.schema)
                 ? (a, b) => item.isEqual(a, b)
                 : undefined,

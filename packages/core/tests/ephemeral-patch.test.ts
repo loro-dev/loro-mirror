@@ -1266,4 +1266,66 @@ describe("ephemeral values in special places", () => {
         eph.apply(remote.encodeAll());
         expect(mirror.getState().r).toEqual([{ x: 1 }]);
     });
+
+    describe("does not store or swap foreign values if nested lists change", () => {
+        type Row = { id: string; x: number };
+        const row = schema.LoroMap({ id: schema.String(), x: schema.Number() });
+        const group = schema.LoroMap({
+            id: schema.String(),
+            rows: schema.LoroList(row, (r) => r.id),
+        });
+        const edits: Record<string, [(rows: Row[]) => Row[], Row[]]> = {
+            reorder: [
+                (rows) => rows.reverse(),
+                [
+                    { id: "q", x: 2 },
+                    { id: "p", x: 1 },
+                ],
+            ],
+            remove: [(rows) => rows.slice(1), [{ id: "q", x: 2 }]],
+            add: [
+                (rows) => [{ id: "n", x: 3 }, ...rows],
+                [
+                    { id: "n", x: 3 },
+                    { id: "p", x: 1 },
+                    { id: "q", x: 2 },
+                ],
+            ],
+        };
+        const combinations = Object.keys(edits).flatMap((name) => [
+            { name, values: [88, 88] },
+            { name, values: [11, 12] },
+        ]);
+        it.each(combinations)("$name with $values", ({ name, values }) => {
+            const [edit, expected] = edits[name];
+            const doc = new LoroDoc();
+            const eph = new EphemeralStore();
+            const mirror = new Mirror({
+                doc,
+                ephemeralStore: eph,
+                schema: schema({ groups: schema.LoroList(group, (g) => g.id) }),
+            });
+            const rows = [
+                { id: "p", x: 1 },
+                { id: "q", x: 2 },
+            ];
+            mirror.setState({
+                groups: [
+                    { id: "a", rows: [] },
+                    { id: "b", rows },
+                ],
+            });
+            const remote = new EphemeralStore();
+            for (const [i, r] of mirror.getState().groups[1].rows.entries()) {
+                remote.set(r.$cid, { x: values[i] });
+            }
+            eph.apply(remote.encodeAll());
+            mirror.setState((s) => {
+                const copies = s.groups[1].rows.map((r) => ({ ...r }));
+                const group = { id: "b", rows: edit(copies) };
+                s.groups.splice(0, 2, group as never, s.groups[0]);
+            });
+            expect(doc.toJSON().groups[0].rows).toEqual(expected);
+        });
+    });
 });

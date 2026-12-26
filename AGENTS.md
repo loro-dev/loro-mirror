@@ -110,7 +110,10 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - Continue in an existing container only if both the old and the new value fit its type
   (`canHold`); otherwise replace it.
 - A mergeable container that is created again has its old content. So compare with what is
-  in it, never assume that it is empty.
+  in it (`diffContents`), never assume that it is empty and never rebuild it: its items and
+  tree nodes keep their ids, or else what peers edit in them is lost and what two peers
+  restore is there twice. This is the only `encode` that runs while writing, for a value that
+  was encoded successfully just before.
 
 - Never write an ephemeral value of another peer to the doc. The state that `setState`
   works on shows them, so `Differ` passes everything that is stored in a new
@@ -140,6 +143,8 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - Nobody may modify an object of the state, or put one into the state that the caller
   still holds. `StateEditor` copies what an event changes; `bindContainerIds` copies what
   the caller passed.
+- A root is found by name and type (`getRootType`), not in `doc.getShallowValue()`, which
+  may show one of another type.
 - Unchanged parts must stay the same objects. Rereading ensures it with `reuseUnchanged`.
 - Do not set `$cid` or tree node ids while writing. `bindContainerIds` sets them once,
   from the doc, after everything is written. `$cid` is not enumerable and locked; a map
@@ -151,6 +156,8 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - `planTree` and `bindContainerIds` must agree on which nodes are new. Both use
   `matchTreeNodes`.
 - The state shows schema defaults for required fields the doc lacks (`Slot.getDefault`).
+  A field must show the same default before and after its map exists, so the `defaultValue`
+  of a map counts for its fields, also for those of the maps in it.
   Every way a map enters the state must add them with `addDefaults`: reading, events and
   `bindContainerIds`. Never write them to the doc unless the user assigns an object to a
   map that is empty there, or assigns the field in a draft. A map that is created because
@@ -165,3 +172,5 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - Test pure logic (`planList`, `planTree`, utilities) directly, with every small input
   rather than examples. Test all else through `Mirror` and a real `LoroDoc`: check the
   state, `doc.toJSON()` and, for minimal writes, `doc.opCount()`. Do not mock Loro.
+- With several peers, check the expected result, such as that both edits are there. Peers
+  that lost the same edit still converge, and each state still matches its doc.

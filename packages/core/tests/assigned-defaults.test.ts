@@ -352,28 +352,105 @@ describe("a map with defaults of its own", () => {
             z: schema.Number({ required: false, defaultValue: 5 }),
             ui: schema.Ignore(),
         });
+        const def = schema({
+            m: schema.LoroMap({
+                a: nested,
+                b: schema.LoroMap({ c: inherit }),
+                ui: schema.Ignore(),
+                n: schema.Number(),
+            }),
+        });
         const mirror = new Mirror({
             doc,
-            schema: schema({
-                m: schema.LoroMap({
-                    a: nested,
-                    b: schema.LoroMap({ c: inherit }),
-                    ui: schema.Ignore(),
-                    n: schema.Number(),
-                }),
-            }),
+            schema: def,
             checkStateConsistency: true,
         });
-        return { doc, mirror };
+        return { doc, mirror, def };
     };
 
     it("keeps showing them once the map is stored", () => {
-        const { doc, mirror } = setupNested();
+        const { doc, mirror, def } = setupNested();
         mirror.setState((s) => {
             s.m.a.x = 11;
         });
         expect(mirror.getState().m.a).toMatchObject({ x: 11, y: 20 });
-        expect(doc.toJSON()).toMatchObject({ m: { a: { x: 11, y: 20 } } });
+        // Writing the others too would overwrite what a peer sets at the same time.
+        expect(doc.toJSON().m.a).toEqual({ x: 11 });
+        const reopened = new Mirror({ doc, schema: def });
+        expect(reopened.getState()).toEqual(mirror.getState());
+    });
+
+    it("counts for the maps in it too, and keeps undeclared keys", () => {
+        const doc = new LoroDoc();
+        const def = schema({
+            m: schema.LoroMap(
+                {
+                    x: schema.Number(),
+                    c: schema.LoroMap({
+                        p: schema.Number(),
+                        q: schema.Number(),
+                    }),
+                    r: schema.LoroMapRecord(schema.Number(), {
+                        defaultValue: { one: 1 } as never,
+                    }),
+                },
+                { defaultValue: { x: 1, c: { q: 3 } } as never },
+            ),
+        });
+        const mirror = new Mirror({ doc, schema: def });
+        const shown = { x: 1, c: { p: 0, q: 3 }, r: { one: 1 } };
+        expect(mirror.getState()).toEqual({ m: shown });
+        mirror.setState((s) => {
+            s.m.c.p = 5;
+        });
+        mirror.setState((s) => {
+            s.m.r.two = 2;
+        });
+        expect(doc.toJSON()).toEqual({
+            m: { c: { p: 5 }, r: { one: 1, two: 2 } },
+        });
+        const expected = { x: 1, c: { p: 5, q: 3 }, r: { one: 1, two: 2 } };
+        expect(mirror.getState()).toEqual({ m: expected });
+        expect(new Mirror({ doc, schema: def }).getState()).toEqual({
+            m: expected,
+        });
+    });
+
+    it("does not overwrite what peers edit at the same time", () => {
+        const def = schema({
+            m: schema.LoroMap(
+                {
+                    a: schema.LoroMap(
+                        {
+                            x: schema.Number(),
+                            y: schema.Number(),
+                            ui: schema.Ignore(),
+                        },
+                        { defaultValue: { x: 10, y: 20 } },
+                    ),
+                },
+                { mergeableMapChildContainers: true },
+            ),
+        });
+        const [a, b, c] = [1, 2, 3].map((id) => {
+            const doc = new LoroDoc();
+            doc.setPeerId(id);
+            return { doc, mirror: new Mirror({ doc, schema: def }) };
+        });
+        a.mirror.setState((s) => {
+            s.m.a.x = 99;
+        });
+        b.mirror.setState((s) => {
+            s.m.a.y = 77;
+        });
+        c.mirror.setState((s) => {
+            s.m.a.ui = "hover";
+        });
+        expect(c.doc.opCount()).toBe(0);
+        a.doc.import(b.doc.export({ mode: "update" }));
+        c.doc.import(a.doc.export({ mode: "update" }));
+        expect(a.mirror.getState().m.a).toEqual({ x: 99, y: 77 });
+        expect(c.mirror.getState().m.a).toEqual({ x: 99, y: 77, ui: "hover" });
     });
 
     it("stores one of them that is assigned", () => {
