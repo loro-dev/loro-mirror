@@ -11,6 +11,7 @@ import { atom } from "jotai";
 import type { LoroDoc, EphemeralStore } from "loro-crdt";
 import { Mirror } from "loro-mirror";
 import type {
+    InferContainerOptions,
     SchemaType,
     InferType,
     InferInputType,
@@ -48,6 +49,19 @@ export interface LoroMirrorAtomConfig<S extends SchemaType> {
      * @default true
      */
     validateUpdates?: boolean;
+
+    /**
+     * Tolerate doc properties that the schema does not declare, for example
+     * those written by peers with a newer schema
+     * @default false
+     */
+    ignoreUnknownProperties?: boolean;
+
+    /**
+     * How to create containers for values that the schema does not describe,
+     * and whether Map children are mergeable by default
+     */
+    inferOptions?: InferContainerOptions;
 
     /**
      * Debug mode - logs operations
