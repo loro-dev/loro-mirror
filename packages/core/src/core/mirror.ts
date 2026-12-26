@@ -31,13 +31,7 @@ import {
     type EphemeralStoreChangeEvent,
     type PathResolverContext,
 } from "./ephemeral.js";
-import {
-    planCatchUp,
-    sameVersion,
-    type DocProjection,
-    type DocVersion,
-    type SynchronizedProjection,
-} from "./doc-projection.js";
+import { DocReplica } from "./doc-replica.js";
 import type { InferContainerOptions } from "../schema/types.js";
 export type { InferContainerOptions } from "../schema/types.js";
 
@@ -465,24 +459,14 @@ export class Mirror<S extends SchemaType> {
     private doc: LoroDoc;
     private schema?: S;
     private state: InferType<S>;
-    /** Pure LoroDoc state without ephemeral overlay, and its doc version */
-    private base: DocProjection<InferType<S>>;
-    private subscribers: Set<SubscriberCallback<InferType<S>>> = new Set();
     /**
-     * - `writing`: Mirror is changing the doc or the ephemeral store. Doc
-     *   events still update the state; their notification waits.
-     * - `notifying`: subscribers are being told about a change Mirror did not
-     *   get from `setState`. Events are handled in full.
-     *
-     * `setState` is ignored outside `idle` (no recursive updates).
+     * The doc-backed part of the state, without the ephemeral overlay. All
+     * writes to the doc go through {@link DocReplica.transact}.
      */
-    private phase: "idle" | "writing" | "notifying" = "idle";
-    /** Doc version Mirror's own write leads to, while it is being committed. */
-    private ownVersion?: DocVersion;
-    /** Counts state changes that came from the doc rather than from Mirror. */
-    private externalRevision = 0;
-    /** The part of {@link externalRevision} subscribers were notified of. */
-    private notifiedRevision = 0;
+    private replica: DocReplica<InferType<S>>;
+    private subscribers: Set<SubscriberCallback<InferType<S>>> = new Set();
+    /** Subscribers are being notified of something other than a `setState`. */
+    private announcing = false;
     private options: MirrorOptions<S>;
     private containerRegistry: ContainerRegistry = new Map();
     private inferOptionsByContainerId: Map<ContainerID, InferContainerOptions> =
@@ -574,8 +558,7 @@ export class Mirror<S extends SchemaType> {
             }
         }
 
-        this.base = this.projectionOf(baseState as InferType<S>);
-        this.state = this.base.state;
+        this.state = baseState as InferType<S>;
 
         // Initialize ephemeral manager if store provided
         if (options.ephemeralStore) {
@@ -589,10 +572,28 @@ export class Mirror<S extends SchemaType> {
 
         // Initialize Loro containers and setup subscriptions
         this.initializeContainers();
-        this.state = this.composeState(this.baseState);
 
-        // Subscribe to the root doc for global updates
-        this.subscriptions.push(this.doc.subscribe(this.handleLoroEvent));
+        // Subscribes to the root doc for global updates
+        this.replica = new DocReplica(this.doc, this.state, {
+            read: (previous) => {
+                const next = this.readDocState(previous);
+                return deepEqual(previous, next) && cidsEqual(previous, next)
+                    ? undefined
+                    : next;
+            },
+            applyEvent: (previous, event) =>
+                this.applyLoroEvent(previous, event),
+            onChange: (state) => {
+                this.state = this.composeState(state);
+            },
+            onExternalChange: () => {
+                this.announce(UpdateSource.LORO);
+            },
+        });
+        this.subscriptions.push(() => {
+            this.replica.dispose();
+        });
+        this.state = this.composeState(this.state);
     }
 
     /**
@@ -716,18 +717,13 @@ export class Mirror<S extends SchemaType> {
         }
 
         // Build initial state snapshot from the current document
-        const currentDocState = this.buildRootStateSnapshot(undefined, {
-            registerContainers: true,
-        });
-        const newState = produce<InferType<S>>((draft) => {
+        const currentDocState = this.buildRootStateSnapshot();
+        this.state = produce<InferType<S>>((draft) => {
             Object.assign(
                 draft as unknown as Record<string, unknown>,
                 currentDocState,
             );
         })(this.state);
-
-        this.base = this.projectionOf(newState);
-        this.state = this.composeState(newState);
     }
 
     private registerContainerHandle(
@@ -907,161 +903,30 @@ export class Mirror<S extends SchemaType> {
         }
     }
 
-    /** Existing accessor name for the doc-only half of {@link base}. */
-    private get baseState(): InferType<S> {
-        return this.base.state;
-    }
-
-    /** Tag a state that matches the doc right now with the doc's version. */
-    private projectionOf(state: InferType<S>): DocProjection<InferType<S>> {
-        return {
-            state,
-            version: this.doc.frontiers(),
-            midTransaction: this.doc.getPendingTxnLength() > 0,
-        };
-    }
-
-    private inPhase(phase: "writing" | "notifying", body: () => void) {
-        const outer = this.phase;
-        this.phase = phase;
-        try {
-            body();
-        } finally {
-            this.phase = outer;
-        }
-    }
-
     /**
-     * Commit only if there is something to commit: an empty commit would
-     * discard metadata set through `doc.setNextCommitOptions()`.
+     * Apply a doc event to the state. Returns undefined if it only concerns
+     * Ignore fields.
      */
-    private commitPending(options?: Parameters<LoroDoc["commit"]>[0]) {
-        if (this.doc.getPendingTxnLength() > 0) this.doc.commit(options);
-    }
-
-    /**
-     * Run an operation that reads the state and writes from it.
-     *
-     * External doc changes are absorbed first, so `body` starts from what the
-     * doc contains. Changes other parties make while it runs are absorbed as
-     * they arrive and announced at the end, also when `body` throws.
-     */
-    private withSynchronizedState<T>(
-        body: (base: SynchronizedProjection<InferType<S>>) => T,
-    ): T {
-        // Usually delivers the event right away, through handleLoroEvent. Done
-        // once: listeners may respond with further uncommitted edits, which
-        // synchronize() reads as they are rather than provoking them again.
-        this.commitPending();
-        try {
-            return body(this.synchronize());
-        } finally {
-            if (this.phase !== "writing") this.notifyExternalChanges();
-        }
-    }
-
-    /**
-     * Absorb whatever the doc contains that the state does not, including
-     * uncommitted operations. Does not commit or notify.
-     *
-     * Committing alone would not be enough: inside a doc listener Loro queues
-     * the event until the outer delivery finishes, and Mirror may not have
-     * received the outer event yet either. Comparing versions covers all cases.
-     */
-    private synchronize(): SynchronizedProjection<InferType<S>> {
-        if (!sameVersion(this.base.version, this.doc.frontiers())) {
-            this.absorbSnapshot();
-        }
-        return this.base as SynchronizedProjection<InferType<S>>;
-    }
-
-    /** {@link synchronize}, but fail if `revision` is no longer current. */
-    private synchronizeUnchangedSince(
-        revision: number,
-    ): SynchronizedProjection<InferType<S>> {
-        const base = this.synchronize();
-        if (this.externalRevision !== revision) {
-            throw new Error(
-                "LoroDoc was modified while setState was computing the new state. " +
-                    "Edit the doc before or after setState, not inside the updater.",
-            );
-        }
-        return base;
-    }
-
-    /** Replace the base with one that includes changes from the doc. */
-    private advanceBase(next: DocProjection<InferType<S>>, changed: boolean) {
-        this.base = next;
-        if (!changed) return;
-        this.state = this.composeState(next.state);
-        if (!this.ownVersion || !sameVersion(next.version, this.ownVersion)) {
-            this.externalRevision += 1;
-        }
-    }
-
-    private absorbSnapshot() {
-        const previous = this.base.state;
-        const state = this.rebuildBaseState();
-        const changed =
-            !deepEqual(previous, state) || !cidsEqual(previous, state);
-        this.advanceBase(
-            this.projectionOf(changed ? state : previous),
-            changed,
-        );
-    }
-
-    private notifyExternalChanges() {
-        if (this.notifiedRevision === this.externalRevision) return;
-        this.notifiedRevision = this.externalRevision;
-        this.inPhase("notifying", () => {
-            this.notifySubscribers(UpdateSource.LORO);
-        });
-    }
-
-    /**
-     * Handle events from the LoroDoc
-     */
-    private handleLoroEvent = (event: LoroEventBatch) => {
-        this.absorbEvent(event);
-        if (this.phase !== "writing") this.notifyExternalChanges();
-    };
-
-    private absorbEvent(event: LoroEventBatch) {
-        const plan = planCatchUp(this.base, event, this.doc.frontiers());
-        if (plan === "reflected") {
-            if (
-                this.base.midTransaction &&
-                sameVersion(event.to, this.base.version)
-            ) {
-                // The transaction the state was read from is now complete.
-                this.base = { ...this.base, midTransaction: false };
-            }
-            return;
-        }
-
+    private applyLoroEvent(
+        previous: InferType<S>,
+        event: LoroEventBatch,
+    ): InferType<S> | undefined {
         // Drop events targeting Ignore fields before anything else: they must
         // not be registered, normalized, applied, or notified.
         const filtered = this.filterIgnoredEvents(event);
+        if (filtered.events.length === 0) return undefined;
         // Pre-register any containers referenced in this batch
         this.registerContainersFromLoroEvent(filtered);
-        if (plan === "snapshot") {
-            this.absorbSnapshot();
-            return;
+        try {
+            // With canonicalized paths this updates roots precisely; no
+            // additional root refresh is required.
+            return this.applyNormalizedLoroEventToState(
+                previous,
+                this.normalizeLoroEventBatch(filtered),
+            );
+        } finally {
+            this.registerContainersFromLoroEvent(filtered);
         }
-
-        const version = event.to;
-        if (filtered.events.length === 0) {
-            this.advanceBase({ ...this.base, version }, false);
-            return;
-        }
-        // Incrementally update the base using event deltas. With canonicalized
-        // paths this updates roots precisely; no root refresh is required.
-        const state = this.applyNormalizedLoroEventToState(
-            this.base.state,
-            this.normalizeLoroEventBatch(filtered),
-        );
-        this.registerContainersFromLoroEvent(filtered);
-        this.advanceBase({ state, version, midTransaction: false }, true);
     }
 
     /**
@@ -1379,59 +1244,6 @@ export class Mirror<S extends SchemaType> {
     }
 
     // Tree node $cid injection happens during event application
-
-    /**
-     * Write changes to the doc and commit them.
-     *
-     * `adoptPendingState` takes `pendingState` as the resulting base. Without
-     * it the base advances from the commit's own event.
-     */
-    private writeToDoc(
-        synced: SynchronizedProjection<InferType<S>>,
-        changes: Change[],
-        pendingState: InferType<S>,
-        options: SetStateOptions | undefined,
-        adoptPendingState: boolean,
-    ) {
-        this.commitOwnWrite(synced, (commit) => {
-            this.applyChangesToLoro(changes, pendingState);
-            if (adoptPendingState) {
-                // Before the commit: its event, and any that listeners add
-                // behind it, are then judged against this version.
-                this.base = this.projectionOf(stripUndefined(pendingState));
-                this.state = this.composeState(this.base.state);
-            }
-            commit(toCommitOptions(options));
-        });
-    }
-
-    /** Run `write` as Mirror's own; it must finish by calling `commit`. */
-    private commitOwnWrite(
-        synced: SynchronizedProjection<InferType<S>>,
-        write: (
-            commit: (options?: Parameters<LoroDoc["commit"]>[0]) => void,
-        ) => void,
-    ) {
-        this.inPhase("writing", () => {
-            write((options) => {
-                const outer = this.ownVersion;
-                const version = this.doc.frontiers();
-                this.ownVersion = version;
-                try {
-                    this.commitPending(options);
-                    // The event is still queued when a doc listener is running.
-                    if (
-                        this.base === synced &&
-                        !sameVersion(synced.version, version)
-                    ) {
-                        this.absorbSnapshot();
-                    }
-                } finally {
-                    this.ownVersion = outer;
-                }
-            });
-        });
-    }
 
     /**
      * Apply a set of changes to the Loro document
@@ -2128,6 +1940,22 @@ export class Mirror<S extends SchemaType> {
         }
     }
 
+    /** Notify of a change that did not come from `setState`. */
+    private announce(source: UpdateSource) {
+        const outer = this.announcing;
+        this.announcing = true;
+        try {
+            this.notifySubscribers(source);
+        } finally {
+            this.announcing = outer;
+        }
+    }
+
+    /** `setState` is ignored while this is true, to prevent recursive updates. */
+    private get isBusy(): boolean {
+        return this.announcing || this.replica.isWriting;
+    }
+
     /** Path resolver context for EphemeralPatchManager */
     private get ephemeralCtx(): PathResolverContext {
         return {
@@ -2155,7 +1983,7 @@ export class Mirror<S extends SchemaType> {
         if (!this.ephemeralManager || deltas.length === 0) return state;
         return this.ephemeralManager.applyDelta(
             state,
-            this.baseState,
+            this.replica.state,
             deltas,
             this.ephemeralCtx,
         );
@@ -2174,12 +2002,14 @@ export class Mirror<S extends SchemaType> {
      * Handle events from the EphemeralStore (both local and remote)
      */
     private handleEphemeralEvent = (event: EphemeralStoreChangeEvent) => {
-        // The writer recomposes the whole overlay when it is done.
-        if (this.phase === "writing") return;
         if (event.by === "local" && this.suppressLocalEphemeralEvents > 0) {
             return;
         }
-        this.state = this.applyEphemeralDeltas(event.deltas);
+        // Patches are placed by container path, which Loro resolves against the
+        // doc as it is now, so the state has to match it.
+        this.replica.view(() => {
+            this.state = this.applyEphemeralDeltas(event.deltas);
+        });
         this.notifySubscribers(UpdateSource.EPHEMERAL);
     };
 
@@ -2202,17 +2032,19 @@ export class Mirror<S extends SchemaType> {
         if (!this.ephemeralManager || !this.ephemeralManager.hasLocalPatches)
             return;
 
-        this.withSynchronizedState((base) => {
-            // A subscriber may have finalized while the state synchronized.
-            if (!this.ephemeralManager?.hasLocalPatches) return;
-            this.commitOwnWrite(base, (commit) => {
-                this.ephemeralManager?.finalize(this.doc, commit);
+        const finalized = this.replica.transact((tx) => {
+            // A subscriber may have finalized while the state caught up.
+            if (!this.ephemeralManager?.hasLocalPatches) return false;
+            tx.write(() => {
+                this.withSuppressedLocalEphemeralEvents(() =>
+                    this.ephemeralManager?.finalize(this.doc),
+                );
             });
-            this.state = this.composeState(this.baseState);
-            this.inPhase("notifying", () => {
-                this.notifySubscribers(UpdateSource.MIRROR);
-            });
+            // Patches may be gone even if nothing was written to the doc.
+            this.state = this.composeState(this.replica.state);
+            return true;
         });
+        if (finalized) this.announce(UpdateSource.MIRROR);
     }
 
     /**
@@ -2750,13 +2582,24 @@ export class Mirror<S extends SchemaType> {
         value: string | number | boolean | null,
         options?: Pick<SetStateOptions, "finalizeTimeout" | "tags">,
     ): void {
-        if (this.phase !== "idle") return;
+        if (this.isBusy) return;
         if (!this.ephemeralManager) {
             throw new Error("patchEphemeral requires an ephemeralStore");
         }
-        const changed = this.withSynchronizedState(() =>
-            this.writeEphemeralValue(containerId, key, value, options),
-        );
+        const change: Change = {
+            container: containerId,
+            key,
+            value,
+            kind: "set",
+        };
+        const changed = this.replica.transact(() => {
+            if (!this.ephemeralManager?.isEligible(change, this.doc)) {
+                throw new Error(
+                    "patchEphemeral only supports primitive values on existing LoroMap keys",
+                );
+            }
+            return this.writeEphemeral([change], options?.finalizeTimeout);
+        });
         if (changed) {
             this.notifySubscribers(
                 UpdateSource.MIRROR,
@@ -2765,38 +2608,21 @@ export class Mirror<S extends SchemaType> {
         }
     }
 
-    private writeEphemeralValue(
-        containerId: ContainerID,
-        key: string,
-        value: string | number | boolean | null,
-        options?: Pick<SetStateOptions, "finalizeTimeout">,
+    /** Write to the EphemeralStore; returns whether anything changed. */
+    private writeEphemeral(
+        changes: EphemeralEligibleChange[],
+        finalizeTimeout: number | undefined,
     ): boolean {
-        if (!this.ephemeralManager) return false;
-        const change: Change = {
-            container: containerId,
-            key,
-            value,
-            kind: "set",
-        };
-        if (!this.ephemeralManager.isEligible(change, this.doc)) {
-            throw new Error(
-                "patchEphemeral only supports primitive values on existing LoroMap keys",
-            );
-        }
-
-        const deltas = this.withSuppressedLocalEphemeralEvents(
-            () =>
-                this.ephemeralManager?.writeValue(containerId, key, value) ??
-                [],
+        const manager = this.ephemeralManager;
+        if (!manager || changes.length === 0) return false;
+        const deltas = this.withSuppressedLocalEphemeralEvents(() =>
+            manager.writeChanges(changes),
         );
         if (deltas.length === 0) return false;
-
-        this.ephemeralManager.scheduleFinalizeAfter(
-            options?.finalizeTimeout,
-            () => {
-                this.finalizeEphemeralPatches();
-            },
-        );
+        // Schedule debounced finalization
+        manager.scheduleFinalizeAfter(finalizeTimeout, () => {
+            this.finalizeEphemeralPatches();
+        });
         this.state = this.applyEphemeralDeltas(deltas);
         return true;
     }
@@ -2871,14 +2697,43 @@ export class Mirror<S extends SchemaType> {
             | Partial<InferInputType<S>>,
         options?: SetStateOptions,
     ): void {
-        if (this.phase !== "idle") return; // Prevent recursive updates
+        if (this.isBusy) return;
 
-        this.withSynchronizedState(() => {
-            const revision = this.externalRevision;
+        this.replica.transact((tx) => {
             const newState = this.computeNextState(updater);
-            // The updater and validators are user code that can reach the doc.
-            const base = this.synchronizeUnchangedSince(revision);
-            this.writeNextState(base, newState, options);
+
+            const ephemeralChanges: EphemeralEligibleChange[] = [];
+            tx.write(() => {
+                // Diff against the composed state (not the replica's) so that
+                // remote ephemeral values are not treated as local changes.
+                const changes = diffContainer(
+                    this.doc,
+                    this.state,
+                    newState,
+                    "",
+                    this.schema,
+                    this.options?.inferOptions,
+                );
+                const manager = this.ephemeralManager;
+                if (!manager) {
+                    this.applyChangesToLoro(changes, newState);
+                    return stripUndefined(newState);
+                }
+                const loroChanges: Change[] = [];
+                for (const change of changes) {
+                    if (manager.isEligible(change, this.doc)) {
+                        ephemeralChanges.push(change);
+                    } else {
+                        loroChanges.push(change);
+                    }
+                }
+                this.applyChangesToLoro(loroChanges, newState);
+            }, toCommitOptions(options));
+            this.writeEphemeral(ephemeralChanges, options?.finalizeTimeout);
+
+            if (this.options.checkStateConsistency && !this.ephemeralManager) {
+                this.checkStateConsistency();
+            }
         });
 
         this.notifySubscribers(
@@ -2936,79 +2791,12 @@ export class Mirror<S extends SchemaType> {
         return newState;
     }
 
-    /** Diff `newState` against the current state and persist the difference. */
-    private writeNextState(
-        base: SynchronizedProjection<InferType<S>>,
-        newState: InferType<S>,
-        options?: SetStateOptions,
-    ): void {
-        // Diff against the composed state (not the base) so that remote
-        // ephemeral overlay values are not treated as local changes.
-        const changes = diffContainer(
-            this.doc,
-            this.state,
-            newState,
-            "",
-            this.schema,
-            this.options?.inferOptions,
-        );
-
-        if (this.ephemeralManager) {
-            // Route changes through ephemeral classification
-
-            const ephemeralChanges: EphemeralEligibleChange[] = [];
-            const loroChanges: Change[] = [];
-            for (const change of changes) {
-                if (this.ephemeralManager.isEligible(change, this.doc)) {
-                    ephemeralChanges.push(change);
-                } else {
-                    loroChanges.push(change);
-                }
-            }
-
-            // Apply non-ephemeral changes directly to LoroDoc
-            if (loroChanges.length > 0) {
-                this.writeToDoc(base, loroChanges, newState, options, false);
-            }
-
-            // Write ephemeral-eligible changes to EphemeralStore
-            if (ephemeralChanges.length > 0) {
-                const deltas = this.withSuppressedLocalEphemeralEvents(
-                    () =>
-                        this.ephemeralManager?.writeChanges(ephemeralChanges) ??
-                        [],
-                );
-                // Schedule debounced finalization
-                this.ephemeralManager.scheduleFinalizeAfter(
-                    options?.finalizeTimeout,
-                    () => {
-                        this.finalizeEphemeralPatches();
-                    },
-                );
-                this.state = this.applyEphemeralDeltas(deltas);
-            }
-        } else {
-            // No ephemeral store — apply everything to LoroDoc
-            this.writeToDoc(base, changes, newState, options, true);
-
-            // A doc listener may have left new operations uncommitted; the
-            // state is not expected to contain those yet.
-            if (
-                this.options.checkStateConsistency &&
-                sameVersion(this.base.version, this.doc.frontiers())
-            ) {
-                this.checkStateConsistency();
-            }
-        }
-    }
-
     checkStateConsistency() {
-        // Compare baseState (doc-only + Ignore) against a fresh doc snapshot.
+        // Compare the replica's state (doc-only + Ignore) against a fresh doc snapshot.
         // Using this.state would include the ephemeral overlay and always diverge
         // when ephemeral patches are active.
-        const base = this.baseState as unknown as Record<string, unknown>;
-        const snapshot = this.buildRootStateSnapshot(base);
-        this.preserveIgnoredComparisonValues(snapshot, base, this.schema);
+        const base = this.replica.state;
+        const snapshot = this.readDocState(base);
         // `$cid` is non-enumerable, so `deepEqual` cannot see it; compare the markers
         // separately to catch a tampered or stale container id in the state.
         const valuesDiverged = !deepEqual(base, snapshot);
@@ -3022,69 +2810,6 @@ export class Mirror<S extends SchemaType> {
                 safeStringify(snapshot),
             );
             throw new Error("[InternalError] State diverged");
-        }
-    }
-
-    // The comparison snapshot owns these objects. Ignore is memory-only: neither
-    // its document value nor its container identities participate in consistency.
-    private preserveIgnoredComparisonValues(
-        snapshot: unknown,
-        base: unknown,
-        schema: SchemaType | undefined,
-    ): void {
-        if (
-            !schema ||
-            !snapshot ||
-            !base ||
-            typeof snapshot !== "object" ||
-            typeof base !== "object"
-        )
-            return;
-        if (isLoroTreeSchema(schema)) {
-            if (!Array.isArray(snapshot) || !Array.isArray(base)) return;
-            for (let i = 0; i < snapshot.length; i++) {
-                const node = snapshot[i] as Record<string, unknown> | undefined;
-                const previous = base[i] as Record<string, unknown> | undefined;
-                if (!node || !previous) continue;
-                // Tree nodes wrap the schema-owned data in { id, data, children }.
-                this.preserveIgnoredComparisonValues(
-                    node.data,
-                    previous.data,
-                    schema.nodeSchema,
-                );
-                this.preserveIgnoredComparisonValues(
-                    node.children,
-                    previous.children,
-                    schema,
-                );
-            }
-            return;
-        }
-        const fresh = snapshot as Record<string, unknown>;
-        const memory = base as Record<string, unknown>;
-        for (const key of new Set([
-            ...Object.keys(fresh),
-            ...Object.keys(memory),
-        ])) {
-            const childSchema = getChildSchema(schema, key);
-            if (childSchema?.type === "ignore") {
-                if (Object.prototype.hasOwnProperty.call(memory, key)) {
-                    Object.defineProperty(fresh, key, {
-                        value: memory[key],
-                        enumerable: true,
-                        configurable: true,
-                        writable: true,
-                    });
-                } else {
-                    delete fresh[key];
-                }
-            } else {
-                this.preserveIgnoredComparisonValues(
-                    fresh[key],
-                    memory[key],
-                    childSchema,
-                );
-            }
         }
     }
 
@@ -3218,15 +2943,13 @@ export class Mirror<S extends SchemaType> {
     }
 
     /**
-     * Build a state snapshot from LoroDoc.
+     * Read the whole state from the LoroDoc, as a successor of `previous`.
      * Ignore fields are preserved from the previous state at every depth
      * (they only exist in memory and are not backed by LoroDoc).
      */
-    private rebuildBaseState(): InferType<S> {
-        const previous = this.baseState as Record<string, unknown>;
-        const snapshot = this.buildRootStateSnapshot(previous, {
-            registerContainers: true,
-        });
+    private readDocState(previousState: InferType<S>): InferType<S> {
+        const previous = previousState as Record<string, unknown>;
+        const snapshot = this.buildRootStateSnapshot(previous);
         // The snapshot leaves out some empty roots that the state shows.
         const declared =
             this.schema?.type === "schema" ? this.schema.definition : undefined;
@@ -3273,8 +2996,8 @@ export class Mirror<S extends SchemaType> {
      */
     private buildRootStateSnapshot(
         prevState?: Record<string, unknown>,
-        options: RootSnapshotOptions = {},
     ): Record<string, unknown> {
+        const options: RootSnapshotOptions = { registerContainers: true };
         if (!this.schema || this.schema.type !== "schema") {
             // Fallback to previous normalization if no schema
             return toNormalizedJson(this.doc) as Record<string, unknown>;

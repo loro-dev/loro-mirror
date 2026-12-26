@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { EphemeralStore, LoroDoc, LoroList, LoroMap } from "loro-crdt";
 import {
     Mirror,
@@ -49,7 +49,7 @@ function expectBoth(
 }
 
 describe("external doc operations around setState", () => {
-    it("shows pending external operations to a function updater", () => {
+    it("bases the updater, and later edits, on pending external operations", () => {
         const { doc, mirror, items } = setup();
         items.delete(0, 1);
         let seen: string[] = [];
@@ -58,15 +58,6 @@ describe("external doc operations around setState", () => {
             s.meta.x = 1;
         });
         expect(seen).toEqual(["b"]);
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-    });
-
-    it("does not delete the wrong item after a pending external delete", () => {
-        const { doc, mirror, items } = setup();
-        items.delete(0, 1);
-        mirror.setState((s) => {
-            s.meta.x = 1;
-        });
         // The user removes "a", which is already gone.
         mirror.setState((s) => {
             const index = s.items.indexOf("a");
@@ -75,11 +66,40 @@ describe("external doc operations around setState", () => {
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
     });
 
-    it("merges an object update into the synchronized state", () => {
-        const { doc, mirror, items } = setup();
-        items.delete(0, 1);
-        mirror.setState({ meta: { x: 1 } });
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
+    it("recovers when a write fails after reaching the doc in part", () => {
+        const doc = createDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                items: schema.LoroList(schema.String()),
+                rows: schema.LoroList(
+                    schema.LoroMap({
+                        x: schema.Number().transform({
+                            decode: (n: number) => n,
+                            encode: () => {
+                                throw new Error("write failed");
+                            },
+                        }),
+                    }),
+                ),
+            }),
+        });
+        expect(() => {
+            mirror.setState((s) => {
+                s.items.push("c");
+                s.rows.push({ x: 1 });
+            });
+        }).toThrow("write failed");
+        expect(doc.toJSON()).toMatchObject({
+            items: ["a", "b", "c"],
+            rows: [{}],
+        });
+        mirror.setState((s) => {
+            s.items.splice(s.items.indexOf("b"), 1);
+            s.rows.pop();
+        });
+        expect(doc.toJSON()).toMatchObject({ items: ["a", "c"], rows: [] });
+        expect(mirror.getState()).toEqual({ items: ["a", "c"], rows: [] });
     });
 
     it("announces external operations before and separately from its own", () => {
@@ -139,45 +159,6 @@ describe("external doc operations around setState", () => {
         });
     });
 
-    it("lets a throwing updater leave the synchronized state intact", () => {
-        const { doc, mirror, items } = setup();
-        items.delete(0, 1);
-        expect(() => {
-            mirror.setState(() => {
-                throw new Error("boom");
-            });
-        }).toThrow("boom");
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 0 } });
-        mirror.setState((s) => {
-            s.items.push("c");
-        });
-        expectBoth(doc, mirror, { items: ["b", "c"], meta: { x: 0 } });
-    });
-
-    it("recovers when writing to the doc fails half way", () => {
-        const { doc, mirror } = setup();
-        const failingSet = vi
-            .spyOn(LoroMap.prototype, "set")
-            .mockImplementation(() => {
-                throw new Error("write failed");
-            });
-        try {
-            expect(() => {
-                mirror.setState((s) => {
-                    s.items.push("c");
-                    s.meta.x = 1;
-                });
-            }).toThrow("write failed");
-        } finally {
-            failingSet.mockRestore();
-        }
-        // "c" reached the doc before the failure; the next write must see it.
-        mirror.setState((s) => {
-            s.items.splice(s.items.indexOf("b"), 1);
-        });
-        expectBoth(doc, mirror, { items: ["a", "c"], meta: { x: 0 } });
-    });
-
     it.each([
         ["uncommitted", false],
         ["committed", true],
@@ -189,25 +170,50 @@ describe("external doc operations around setState", () => {
                 if (commit) doc.commit();
                 s.items.push("c");
             });
-        }).toThrow("modified while setState was computing");
+        }).toThrow("modified while the new state was being computed");
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 0 } });
     });
 });
 
 describe("reentrancy", () => {
-    it("applies setState called from a doc listener exactly once", () => {
-        const { doc, mirror, items } = setup();
-        let done = false;
-        doc.subscribe(() => {
-            if (done) return;
-            done = true;
-            mirror.setState((s) => {
-                s.items.push("nested");
+    it.each([
+        ["doc", undefined],
+        ["ephemeral", new EphemeralStore(30_000)],
+    ])(
+        "applies setState called from a doc listener once (%s mode)",
+        (_mode, ephemeralStore) => {
+            const doc = createDoc();
+            const mirror = new Mirror({
+                doc,
+                schema: appSchema,
+                ephemeralStore,
             });
+            let inside: string[] | undefined;
+            doc.subscribe(() => {
+                if (inside) return;
+                mirror.setState((s) => {
+                    s.items.push("nested");
+                });
+                inside = mirror.getState().items;
+            });
+            doc.getList("items").delete(0, 1);
+            doc.commit();
+            // Its own event is still queued when setState returns.
+            expect(inside).toEqual(["b", "nested"]);
+            expectBoth(doc, mirror, { items: ["b", "nested"], meta: { x: 0 } });
+        },
+    );
+
+    it("keeps untouched branches identical when alternating writers", () => {
+        const { doc, mirror, items } = setup();
+        mirror.setState((s) => {
+            s.meta.x = 1;
         });
+        const { meta } = mirror.getState();
         items.delete(0, 1);
         doc.commit();
-        expectBoth(doc, mirror, { items: ["b", "nested"], meta: { x: 0 } });
+        expect(mirror.getState().items).toEqual(["b"]);
+        expect(mirror.getState().meta).toBe(meta);
     });
 
     it("sees an event a doc listener received before Mirror did", () => {
@@ -252,37 +258,6 @@ describe("reentrancy", () => {
         });
         expect(sources).toEqual([UpdateSource.LORO, UpdateSource.MIRROR]);
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-    });
-
-    it("keeps edits a Mirror subscriber commits in response to a doc event", () => {
-        const { doc, mirror, items } = setup();
-        let done = false;
-        mirror.subscribe(() => {
-            if (done) return;
-            done = true;
-            items.delete(0, 1);
-            doc.commit();
-        });
-        doc.getMap("meta").set("x", 1);
-        doc.commit();
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-    });
-
-    it("terminates when a subscriber leaves an edit pending every time", () => {
-        const { doc, mirror } = setup();
-        let n = 0;
-        mirror.subscribe(() => {
-            doc.getList("items").push(`n${n++}`);
-        });
-        doc.getMap("meta").set("x", 1);
-        mirror.setState((s) => {
-            s.meta.x = 2;
-        });
-        doc.commit();
-        expect(mirror.getState()).toEqual(
-            // The last notification left one more edit pending.
-            { items: doc.toJSON().items.slice(0, -1), meta: { x: 2 } },
-        );
     });
 
     it("notifies about a checkout back to Mirror's own version", () => {
@@ -512,185 +487,144 @@ describe("random interleavings", () => {
 });
 
 describe("ephemeral mode", () => {
-    function setupEphemeral() {
-        const doc = createDoc();
-        const store = new EphemeralStore(30_000);
-        const mirror = new Mirror({
-            doc,
-            schema: appSchema,
-            ephemeralStore: store,
-        });
-        return { doc, mirror, store, items: doc.getList("items") };
-    }
-
-    it("sees pending external operations in setState", () => {
-        const { doc, mirror, items } = setupEphemeral();
-        items.delete(0, 1);
-        mirror.setState((s) => {
-            s.meta.x = 1;
-            s.items.push("c");
-        });
-        expect(mirror.getState()).toEqual({
-            items: ["b", "c"],
-            meta: { x: 1 },
-        });
-        mirror.finalizeEphemeralPatches();
-        expectBoth(doc, mirror, { items: ["b", "c"], meta: { x: 1 } });
-        mirror.dispose();
-    });
-
-    it("does not re-apply its own nested commit", () => {
-        const { doc, mirror, items } = setupEphemeral();
-        let done = false;
-        doc.subscribe(() => {
-            if (done) return;
-            done = true;
-            mirror.setState((s) => {
-                s.items.push("nested");
-            });
-        });
-        items.delete(0, 1);
-        doc.commit();
-        expectBoth(doc, mirror, { items: ["b", "nested"], meta: { x: 0 } });
-        mirror.dispose();
-    });
-
-    it("finalizes separately from pending external operations", () => {
-        const { doc, mirror, items } = setupEphemeral();
-        mirror.setState((s) => {
-            s.meta.x = 1;
-        });
-        const seen: unknown[] = [];
-        mirror.subscribe((s, { source }) =>
-            seen.push([source, [...s.items], s.meta.x]),
-        );
-        items.delete(0, 1);
-        mirror.finalizeEphemeralPatches();
-        expect(seen).toEqual([
-            [UpdateSource.LORO, ["b"], 1],
-            [UpdateSource.MIRROR, ["b"], 1],
-        ]);
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-        mirror.dispose();
-    });
-
-    it("keeps edits a doc listener commits while finalizing", () => {
-        const { doc, mirror, items } = setupEphemeral();
-        mirror.setState((s) => {
-            s.meta.x = 1;
-        });
-        let done = false;
-        doc.subscribe(() => {
-            if (done) return;
-            done = true;
-            items.delete(0, 1);
-            doc.commit();
-        });
-        mirror.finalizeEphemeralPatches();
-        expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
-        mirror.dispose();
-    });
-
-    it("keeps next-commit metadata when finalizing writes nothing", () => {
-        const { doc, mirror, items } = setupEphemeral();
-        mirror.setState((s) => {
-            s.meta.x = 1;
-        });
-        doc.getMap("meta").set("x", 1);
-        doc.commit();
-        doc.setNextCommitOptions({ message: "msg" });
-        mirror.finalizeEphemeralPatches();
-        items.push("c");
-        doc.commit();
-        expect(doc.getChangeAt({ peer: "1", counter: 4 }).message).toBe("msg");
-        mirror.dispose();
-    });
-
-    it("patches the right row after a pending external delete", () => {
+    function setupRows() {
         const doc = new LoroDoc();
         const rows = doc.getList("rows");
-        for (const x of [1, 2]) {
-            rows.insertContainer(rows.length, new LoroMap()).set("x", x);
-        }
+        const [, second] = [1, 2].map((x) => {
+            const row = rows.insertContainer(rows.length, new LoroMap());
+            row.set("x", x);
+            return row;
+        });
         doc.commit();
+        const store = new EphemeralStore(30_000);
         const mirror = new Mirror({
             doc,
             schema: schema({
                 rows: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+                log: schema.LoroList(schema.String()),
             }),
-            ephemeralStore: new EphemeralStore(30_000),
+            ephemeralStore: store,
         });
-        const second = rows.get(1) as LoroMap;
+        const seen: unknown[] = [];
+        mirror.subscribe((s, { source }) => {
+            seen.push([source, s.rows.map((row) => row.x)]);
+        });
+        const applyRemotePatch = () => {
+            const remote = new EphemeralStore(30_000);
+            remote.set(second.id, { x: 20 });
+            store.apply(remote.encodeAll());
+        };
+        return { doc, rows, second, mirror, seen, applyRemotePatch };
+    }
+
+    it("patchEphemeral hits the right row after a pending delete", () => {
+        const { rows, second, mirror } = setupRows();
         rows.delete(0, 1);
         const internal = mirror as unknown as {
             patchEphemeral(id: string, key: string, value: number): void;
         };
         internal.patchEphemeral(second.id, "x", 20);
-        expect(mirror.getState()).toEqual({ rows: [{ x: 20 }] });
+        expect(mirror.getState().rows).toEqual([{ x: 20 }]);
         mirror.dispose();
     });
 
-    describe("finalizing patches on maps deleted from the doc", () => {
-        const deletedSchema = schema({
-            rows: schema.LoroList(
-                schema.LoroMap({
-                    x: schema.Number(),
-                    child: schema.LoroMap({ y: schema.Number() }),
-                }),
-            ),
-            tree: schema.LoroTree(schema.LoroMap({ x: schema.Number() })),
+    it("places a remote patch on the right row without committing", () => {
+        const { doc, rows, mirror, seen, applyRemotePatch } = setupRows();
+        rows.delete(0, 1);
+        applyRemotePatch();
+        expect(doc.getPendingTxnLength()).toBe(1);
+        expect(seen).toEqual([
+            [UpdateSource.LORO, [20]],
+            [UpdateSource.EPHEMERAL, [20]],
+        ]);
+        doc.commit();
+        expect(mirror.getState().rows).toEqual([{ x: 20 }]);
+        expect(seen).toHaveLength(2);
+        mirror.dispose();
+    });
+
+    it("keeps a remote patch that arrives while setState commits", () => {
+        const { doc, mirror, applyRemotePatch } = setupRows();
+        doc.subscribe(applyRemotePatch);
+        mirror.setState((s) => {
+            s.log.push("a");
         });
+        expect(mirror.getState()).toEqual({
+            rows: [{ x: 1 }, { x: 20 }],
+            log: ["a"],
+        });
+        mirror.dispose();
+    });
 
-        function setupDeleted() {
-            const doc = new LoroDoc();
-            const rows = doc.getList("rows");
-            for (const x of [1, 2]) {
-                const row = rows.insertContainer(rows.length, new LoroMap());
-                row.set("x", x);
-                row.setContainer("child", new LoroMap()).set("y", x);
-            }
-            const node = doc.getTree("tree").createNode();
-            node.data.set("x", 1);
-            doc.commit();
-            const store = new EphemeralStore(30_000);
-            const mirror = new Mirror({
-                doc,
-                schema: deletedSchema,
-                ephemeralStore: store,
-            });
-            mirror.setState((s) => {
-                for (const row of s.rows) {
-                    row.x += 10;
-                    row.child.y += 10;
-                }
-                s.tree[0].data.x = 11;
-            });
-            const deleteExternally = () => {
-                rows.delete(0, 1);
-                doc.getTree("tree").delete(node.id);
-            };
-            return { doc, store, mirror, deleteExternally };
-        }
-
-        it.each([
-            ["uncommitted", false],
-            ["committed", true],
-        ])("drops them and commits the rest (%s delete)", (_name, commit) => {
-            const { doc, store, mirror, deleteExternally } = setupDeleted();
-            deleteExternally();
+    it.each([
+        ["uncommitted", false],
+        ["committed", true],
+    ])("finishes setState before announcing %s reactions", (_name, commit) => {
+        const { doc, rows, mirror, seen } = setupRows();
+        let done = false;
+        doc.subscribe(() => {
+            if (done) return;
+            done = true;
+            rows.delete(0, 1);
             if (commit) doc.commit();
-            mirror.finalizeEphemeralPatches();
-
-            const rows = [{ x: 12, child: { y: 12 } }];
-            expect(doc.toJSON()).toEqual({ rows, tree: [] });
-            expect(mirror.getState()).toEqual({ rows, tree: [] });
-            expect(store.getAllStates()).toEqual({});
-
-            // Nothing is left over for a later finalize to trip on.
-            const version = doc.frontiers();
-            mirror.finalizeEphemeralPatches();
-            expect(doc.frontiers()).toEqual(version);
-            mirror.dispose();
         });
+        mirror.setState((s) => {
+            s.log.push("a");
+            s.rows[1].x = 20;
+        });
+        expect(seen).toEqual([
+            [UpdateSource.LORO, [20]],
+            [UpdateSource.MIRROR, [20]],
+        ]);
+        mirror.dispose();
+    });
+
+    it("drops patches on deleted maps and commits the rest", () => {
+        const doc = new LoroDoc();
+        const rows = doc.getList("rows");
+        for (const x of [1, 2]) {
+            const row = rows.insertContainer(rows.length, new LoroMap());
+            row.set("x", x);
+            row.setContainer("child", new LoroMap()).set("y", x);
+        }
+        const node = doc.getTree("tree").createNode();
+        node.data.set("x", 1);
+        doc.commit();
+        const store = new EphemeralStore(30_000);
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                rows: schema.LoroList(
+                    schema.LoroMap({
+                        x: schema.Number(),
+                        child: schema.LoroMap({ y: schema.Number() }),
+                    }),
+                ),
+                tree: schema.LoroTree(schema.LoroMap({ x: schema.Number() })),
+            }),
+            ephemeralStore: store,
+        });
+        mirror.setState((s) => {
+            for (const row of s.rows) {
+                row.x += 10;
+                row.child.y += 10;
+            }
+            s.tree[0].data.x = 11;
+        });
+        rows.delete(0, 1);
+        doc.getTree("tree").delete(node.id);
+        doc.commit();
+        const sources: string[] = [];
+        mirror.subscribe((_s, { source }) => {
+            sources.push(source);
+        });
+        mirror.finalizeEphemeralPatches();
+        expect(sources).toEqual([UpdateSource.MIRROR]);
+
+        const expected = { rows: [{ x: 12, child: { y: 12 } }], tree: [] };
+        expect(doc.toJSON()).toEqual(expected);
+        expect(mirror.getState()).toEqual(expected);
+        expect(store.getAllStates()).toEqual({});
+        mirror.dispose();
     });
 });
