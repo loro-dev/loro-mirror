@@ -271,9 +271,15 @@ export class EphemeralPatchManager {
     /**
      * Finalize: commit locally-written ephemeral values to LoroDoc.
      * Only commits values that still match what we last wrote (not overwritten by remote).
-     * Returns true if any changes were committed.
+     * `commit` is called at most once, after all values have been written.
+     * Returns true if there were values to commit.
      */
-    finalize(doc: LoroDoc): boolean {
+    finalize(
+        doc: LoroDoc,
+        commit: () => void = () => {
+            doc.commit();
+        },
+    ): boolean {
         if (this.localValues.size === 0) return false;
 
         this.clearTimer();
@@ -319,7 +325,7 @@ export class EphemeralPatchManager {
         }
 
         if (hasChanges) {
-            doc.commit();
+            commit();
         }
 
         this.localValues.clear();

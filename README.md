@@ -444,6 +444,7 @@ const mySchema = schema({ outline: schema.LoroTree(node) });
 - `getState(): State`: Returns the current in-memory state view.
 - `setState(updater, options?)`: Update state and sync to Loro. Runs synchronously. When `ephemeralStore` is configured, eligible changes are automatically routed through EphemeralStore. See [Ephemeral Patches](#ephemeral-patches).
     - **`updater`**: either a partial object to shallow-merge or a function that may mutate a draft (Immer-style) or return a new state object.
+    - If the doc has uncommitted operations, they are committed and mirrored first (notifying subscribers with source `LORO`), so the updater always sees the latest doc. Do not edit the doc inside the updater: if that changes the mirrored state, `setState` throws without writing.
     - **`options`**: `{ tags?: string | string[]; finalizeTimeout?: number }` – tags are delivered to subscribers in metadata; `finalizeTimeout` (default 50 000 ms) controls the debounce delay before ephemeral values auto-commit.
 - `finalizeEphemeralPatches()`: Immediately commit pending ephemeral patches to LoroDoc (e.g. on `mouseup`).
 - `subscribe(callback): () => void`: Subscribe to state changes. `callback` receives `(state, metadata)` where `metadata` includes:

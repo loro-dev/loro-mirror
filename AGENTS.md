@@ -54,4 +54,9 @@ Consistency checks exclude Ignore values and their container identities at neste
 schema paths as well as roots; document changes to Ignore must not make later
 normal setState calls fail. Normal sibling values and identities remain checked.
 
+Mirror's base state is stored with the doc version it reflects
+(`core/doc-projection.ts`). Decide whether to skip a doc event by comparing
+versions, never by whether Mirror is currently writing, and pass the
+`SynchronizedProjection` from `synchronize()` to anything that writes to the doc.
+
 Tree consistency comparison applies nodeSchema to each node.data and the tree schema to children; wrapper fields are not node data. Ignore projection must not suppress comparison of ordinary tree fields.
