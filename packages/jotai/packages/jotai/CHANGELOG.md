@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.4.0](https://github.com/loro-dev/loro-mirror/compare/loro-mirror-jotai-v2.3.3...loro-mirror-jotai-v2.4.0) (2026-12-26)
+
+
+### Features
+
+* **core:** show defaults for required fields that the doc lacks, without writing them ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **core:** throw for values that Loro cannot store, such as a Date or undefined in a list ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+
+
+### Bug Fixes
+
+* **core:** empty a root in the doc when it is removed from the state or set to null ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **core:** keep the content of mergeable containers that are set again ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **core:** make fields with required false optional in InferInputType ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **core:** support lists that contain the same id more than once ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **core:** undo an update as a whole if it fails halfway ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **deps:** require loro-crdt 1.16.4 or later ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* keep the state and the doc the same, with a simpler core ([#107](https://github.com/loro-dev/loro-mirror/issues/107)) ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+* **react:** stop rendering forever with inline selectors and accept options in setters ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+
+
+### Performance Improvements
+
+* **core:** update only what changed in long lists ([d872323](https://github.com/loro-dev/loro-mirror/commit/d872323ca721ec34e2fc670bbf5cdb8ced3c38bb))
+
 ## [2.3.3](https://github.com/loro-dev/loro-mirror/compare/loro-mirror-jotai-v2.3.2...loro-mirror-jotai-v2.3.3) (2026-09-10)
 
 
