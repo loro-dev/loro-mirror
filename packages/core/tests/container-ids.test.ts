@@ -287,3 +287,81 @@ describe("values that get a container, or none, for the first time", () => {
         });
     });
 });
+
+describe("values of a transform belong to the application", () => {
+    it.each([1, 17])("does not take a stored id for a container: %i", (n) => {
+        const ref = schema.String().transform({
+            decode: (target) => ({ target }),
+            encode: (value: { target: string }) => value.target,
+        });
+        const doc = new LoroDoc();
+        const { id } = doc.getMap("src");
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                src: schema.LoroMap({ x: schema.Number() }),
+                refs: schema.LoroList(ref),
+            }),
+        });
+        mirror.setState({
+            src: { x: 7 },
+            refs: Array.from({ length: n }, () => ({ target: id })),
+        });
+        mirror.setState((s) => {
+            s.refs[0] = { target: "cid:root-other:Map" };
+        });
+        expect(doc.toJSON().src).toEqual({ x: 7 });
+        expect(doc.toJSON().refs[0]).toBe("cid:root-other:Map");
+    });
+
+    it("keeps them as they are, even if they contain a map of the state", () => {
+        class Ref {
+            self = this;
+            constructor(readonly row: object & { $cid?: string }) {
+                Object.freeze(this);
+            }
+        }
+        const rows = new Map<string, object>();
+        const ref = schema.String({ required: false }).transform({
+            decode: (id) => new Ref(rows.get(id) ?? {}),
+            encode: (value: Ref) => value.row.$cid ?? "",
+        });
+        const mirror = new Mirror({
+            doc: new LoroDoc(),
+            schema: schema({
+                rows: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+                m: schema.LoroMap({ ref, refs: schema.LoroList(ref) }),
+            }),
+        });
+        mirror.setState({ rows: [{ x: 1 }] });
+        const [row] = mirror.getState().rows;
+        rows.set(row.$cid, row);
+        const value = new Ref(row);
+        mirror.setState({ m: { ref: value, refs: [value] } });
+        expect(mirror.getState().m.ref).toBe(value);
+        expect(mirror.getState().m.refs[0]).toBe(value);
+        expect(value.row).toBe(row);
+    });
+});
+
+it("does not share plain values with the caller", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("obj", { x: { y: 1 } });
+    map.setContainer("list", new LoroList()).push({ x: { y: 1 } });
+    doc.commit();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            m: schema.LoroMap({ obj: schema.Any(), list: schema.Any() }),
+        }),
+    });
+    const obj = { x: { y: 1 } };
+    const item = { x: { y: 1 } };
+    mirror.setState({ m: { obj, list: [item] } });
+    obj.x.y = 8;
+    item.x.y = 9;
+    expect(mirror.getState()).toEqual({
+        m: { obj: { x: { y: 1 } }, list: [{ x: { y: 1 } }] },
+    });
+});

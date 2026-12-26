@@ -102,6 +102,9 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - Ask the `Slot` how to store or read a value. Do not look at `schema.type` or the infer
   options to decide that elsewhere, or a value will be stored in one way when it is set
   and in another when it is inserted.
+- What a transform decodes and Ignore values belong to the application (`Slot.isOpaque`). Never
+  look for ids in them, copy or change them, even if they have a map of the state inside. A
+  string that they are stored as may be the id of a container that is elsewhere.
 - A slot depends only on the path of a container, so never keep a registry of
   containers. `root.at(doc.getPathToContainer(id))` gives the slot of any; the path is
   undefined if the container was deleted.
@@ -114,7 +117,9 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   that it needs. Never assume that it is empty and never rebuild it: its items and tree
   nodes keep their ids, or else what peers edit in them is lost and what two peers restore
   is there twice. The state did not show this content, so code of the application may fail
-  for it, which must not prevent the write (`diffUnseen`).
+  for it, which must not prevent the write (`diffUnseen`). For the same reason, a field that
+  only shows its default there has to be stored if the caller sets it. `Differ` must choose the
+  same container as `ensureMergeable`: one that is there comes first.
 
 - Never write an ephemeral value of another peer to the doc. The state that `setState`
   works on shows them, so `Differ` passes everything that is stored in a new

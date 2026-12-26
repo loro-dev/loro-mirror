@@ -323,22 +323,24 @@ export function getMergeableId(
     key: string,
     type: ContainerType,
 ): ContainerID {
-    const escape = (name: string) =>
-        name
-            .replaceAll("\\", "\\\\")
-            .replaceAll(">", "\\>")
-            .replaceAll("/", "\\s")
-            .replaceAll("\0", "\\0");
     const root = "cid:root-";
     const name = parent.slice(root.length, parent.lastIndexOf(":"));
     let path: string;
     if (parent.startsWith(`${root}🤝:`)) path = name;
-    else if (parent.startsWith(root)) path = `🤝:$${escape(name)}`;
+    else if (parent.startsWith(root)) path = `🤝:$${escapeName(name)}`;
     else {
         const [counter, peer] = parent.split(":")[1].split("@");
         path = `🤝:@${BigInt(peer).toString(36)}:${Number(counter).toString(36)}`;
     }
-    return `${root}${path}>${escape(key)}:${type}`;
+    return `${root}${path}>${escapeName(key)}:${type}`;
+}
+
+function escapeName(name: string): string {
+    return name
+        .replaceAll("\\", "\\\\")
+        .replaceAll(">", "\\>")
+        .replaceAll("/", "\\s")
+        .replaceAll("\0", "\\0");
 }
 
 export function getRootContainerByType(

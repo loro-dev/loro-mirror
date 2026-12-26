@@ -105,6 +105,15 @@ export class Slot {
         return this.schema?.type === "ignore";
     }
 
+    /**
+     * Whether a value here belongs to the application as a whole: Ignore values, and what
+     * a transform gives. Never look for containers or ids in it, even if it has a map of
+     * the state inside, and never copy or change it.
+     */
+    get isOpaque(): boolean {
+        return this.isIgnored || hasTransform(this.schema);
+    }
+
     /** Whether there are Ignore values here or anywhere below. */
     get hasIgnored(): boolean {
         return (this.containsIgnored ??= schemaContainsIgnoreField(
@@ -290,8 +299,8 @@ export class Slot {
     /** The type of the container that `value` is stored in, if it needs one. */
     getContainerType(value: unknown): ContainerType | undefined {
         const { schema, infer } = this;
-        // Ignored items of a list are stored too, but nothing looks inside.
-        if (this.isIgnored || hasTransform(schema)) return undefined;
+        // Ignored items of a list are stored too, as plain values.
+        if (this.isOpaque) return undefined;
         const declared = schema?.getContainerType();
         if (declared) {
             if (canHold(declared, value)) return declared;

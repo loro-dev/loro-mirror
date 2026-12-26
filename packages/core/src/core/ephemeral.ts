@@ -12,13 +12,7 @@ import { pairItems } from "./list-plan.js";
 import type { Slot } from "./slot.js";
 import { StateEditor } from "./state-editor.js";
 import { childrenOf, indexNodes, type TreeNodeInput } from "./tree-plan.js";
-import {
-    defineCidProperty,
-    getCid,
-    getOwn,
-    hasTransform,
-    isObject,
-} from "./utils.js";
+import { defineCidProperty, getCid, getOwn, isObject } from "./utils.js";
 
 /** Values by the key of the map in the doc that they cover. */
 type Patch = Record<string, unknown>;
@@ -232,7 +226,7 @@ export class EphemeralPatches {
             }));
 
         const uncover: Uncover = (value, slot, old) => {
-            if (slot.isIgnored || hasTransform(slot.schema)) return value;
+            if (slot.isOpaque) return value;
             if (Array.isArray(value) && slot.schema?.type === "loro-tree") {
                 return uncoverNodes(value, slot.child(), indexNodes(old));
             }

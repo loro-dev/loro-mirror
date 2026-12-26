@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+    EphemeralStore,
     isContainer,
     LoroDoc,
     LoroList,
@@ -972,6 +973,83 @@ describe("restoring a mergeable container runs no code of the application while 
         }).toThrow();
         expect(doc.opCount()).toBe(before);
         expect(mirror.getState().rows[0].$cid).toBe($cid);
+    });
+
+    it("stores a field that is set to its default", () => {
+        const doc = new LoroDoc();
+        const slot = schema.LoroMap(
+            { x: schema.Number({ defaultValue: 5 }), y: schema.Number() },
+            { required: false },
+        );
+        const mirror = new Mirror({
+            doc,
+            schema: schema({ m: schema.LoroMap({ slot }, mergeable) }),
+        });
+        const remove = () => {
+            mirror.setState((s) => {
+                delete s.m.slot;
+            });
+        };
+        mirror.setState({ m: { slot: { y: 8 } } } as never);
+        const saved = mirror.getState().m.slot;
+        remove();
+        // Nobody set `x` in this one: it only shows the default.
+        mirror.setState({ m: { slot: saved } });
+        expect(doc.toJSON().m.slot).toEqual({ y: 8 });
+        remove();
+        mirror.setState({ m: { slot: { x: 5, y: 9 } } });
+        expect(doc.toJSON().m.slot).toEqual({ x: 5, y: 9 });
+    });
+
+    it("handles an old tree node that cannot be decoded", () => {
+        const doc = new LoroDoc();
+        const json = schema.String().transform({
+            decode: (value) => JSON.parse(value) as number,
+            encode: (value: number) => JSON.stringify(value),
+        });
+        const map = doc.getMap("m");
+        map.ensureMergeableTree("t").createNode().data.set("json", "{bad");
+        map.delete("t");
+        doc.commit();
+        const t = schema.LoroTree(schema.LoroMap({ json }), {
+            required: false,
+        });
+        const mirror = new Mirror({
+            doc,
+            schema: schema({ m: schema.LoroMap({ t }, mergeable) }),
+        });
+        const node = { id: "", data: { json: 1 }, children: [] };
+        mirror.setState({ m: { t: [node] } } as never);
+        expect(doc.toJSON().m.t).toMatchObject([{ meta: { json: "1" } }]);
+    });
+
+    it("writes to the regular container that an ephemeral null covers", () => {
+        const doc = new LoroDoc();
+        doc.getMap("m").setContainer("slot", new LoroMap()).set("x", 1);
+        doc.getList("rows").pushContainer(new LoroMap()).set("x", 1);
+        doc.commit();
+        const row = schema.LoroMap({ x: schema.Number() });
+        const slot = schema.LoroMap(
+            { x: schema.Number() },
+            { required: false },
+        );
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: new EphemeralStore(),
+            schema: schema({
+                rows: schema.LoroList(row),
+                m: schema.LoroMap({ slot }, mergeable),
+            }),
+        });
+        mirror.setState((s) => {
+            s.m.slot = null as never;
+        });
+        mirror.setState((s) => {
+            s.m.slot = { x: 2 } as never;
+        });
+        const expected = { rows: [{ x: 1 }], m: { slot: { x: 2 } } };
+        expect(doc.toJSON()).toEqual(expected);
+        expect(mirror.getState()).toEqual(expected);
     });
 
     it("derives the same ids as Loro", () => {

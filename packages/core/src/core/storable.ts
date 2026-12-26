@@ -1,6 +1,6 @@
 import { findChangedRange, getItemSet } from "./list-plan.js";
 import type { Slot } from "./slot.js";
-import { getOwn, hasTransform, isObject } from "./utils.js";
+import { getOwn, isObject } from "./utils.js";
 
 /**
  * Throw if a part of `value` that is not in `old` contains something Loro cannot
@@ -13,7 +13,7 @@ export function assertStorable(
     slot: Slot,
     path: string[] = [],
 ): void {
-    if (value === old || slot.isIgnored || hasTransform(slot.schema)) return;
+    if (value === old || slot.isOpaque) return;
     const reject = (what: string) => {
         throw new Error(
             `Cannot store ${what} in LoroDoc (at "${path.join(".")}")`,

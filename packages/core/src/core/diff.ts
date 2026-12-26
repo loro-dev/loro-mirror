@@ -132,7 +132,10 @@ class Differ {
         return differ.changes;
     }
 
-    /** The mergeable container that `value` gets into at `key`, if there was one before. */
+    /**
+     * The container that `ensureMergeable` gives for `value` at `key`, if it exists: the one
+     * that is there, which an ephemeral value may cover, or a mergeable one from before.
+     */
     private findMergeable(
         id: ContainerID,
         key: string,
@@ -142,7 +145,11 @@ class Differ {
         const type = slot.isMergeable
             ? slot.getContainerType(value)
             : undefined;
-        return type && this.doc.getContainerById(getMergeableId(id, key, type));
+        if (!type) return undefined;
+        const map = this.doc.getContainerById(id) as LoroMap | undefined;
+        const current = map?.get(key);
+        if (isContainer(current) && current.kind() === type) return current;
+        return this.doc.getContainerById(getMergeableId(id, key, type));
     }
 
     /**
@@ -337,6 +344,13 @@ class Differ {
         next: MapValue,
         slot: Slot,
     ): (key: string) => boolean {
+        if (this.isSame) {
+            // `old` was read with defaults that the state never showed. A caller who puts a
+            // map of the state back did not choose its defaults, anyone else did.
+            if (getCid(next) === id) return () => true;
+            const map = this.doc.getContainerById(id) as LoroMap | undefined;
+            return (key) => map?.get(key) !== undefined;
+        }
         const assignedKeys = this.usage?.assigned.get(old);
         // Rule out most maps without asking the doc.
         const isInitialized =
@@ -386,7 +400,7 @@ class Differ {
         for (const { oldIndex, newIndex } of plan.updates) {
             const before = old[oldIndex];
             const value = next[newIndex];
-            const id = item.isIgnored ? undefined : getCid(before);
+            const id = item.isOpaque ? undefined : getCid(before);
             if (id && isObject(value)) {
                 this.diffMap(id, before as MapValue, value, item);
                 continue;

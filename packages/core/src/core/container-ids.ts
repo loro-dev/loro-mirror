@@ -119,7 +119,7 @@ export function bindContainerIds<T>(
                 : getOwn(old, key);
             if (child === oldChild) continue;
             const childSlot = slot.child(key);
-            if (childSlot.isIgnored) continue;
+            if (childSlot.isOpaque) continue;
             let bound: unknown;
             if (child instanceof Uint8Array) {
                 bound = new Uint8Array(child);
@@ -131,13 +131,13 @@ export function bindContainerIds<T>(
                 if (container === undefined) {
                     // Nothing was stored, so this is what a new reader sees.
                     const shown = slot.getDefault(key);
-                    if (!isObject(shown)) bound = withoutCids(child);
+                    if (!isObject(shown)) bound = toPlain(child);
                     else {
                         bound = childSlot.hasIgnored
                             ? withIgnored(shown, child, childSlot)
                             : shown;
                     }
-                } else if (!isContainer(container)) bound = withoutCids(child);
+                } else if (!isContainer(container)) bound = toPlain(child);
                 else bound = bind(container, child, oldChild, childSlot);
             }
             if (bound === child) continue;
@@ -179,8 +179,8 @@ export function bindContainerIds<T>(
         if (!Array.isArray(value)) return value;
         const itemSlot = slot.child();
         const result: unknown[] = [...value];
-        // Like all Ignore values, these stay what the caller passed.
-        if (itemSlot.isIgnored) return result;
+        // A string that an item is stored as may look like the id of a container.
+        if (itemSlot.isOpaque) return result;
         const oldItems: unknown[] = Array.isArray(old) ? old : [];
         const { start, newEnd: end } = findChangedRange(oldItems, value);
         if (!value.slice(start, end).some(isBindable)) return result;
@@ -204,7 +204,7 @@ export function bindContainerIds<T>(
             }
             const id = idAt(i);
             if (typeof id !== "string" || !isContainerId(id)) {
-                result[i] = withoutCids(item);
+                result[i] = toPlain(item, known.has(item));
                 continue;
             }
             // An object of the old state with the right id is right as a whole.
@@ -301,23 +301,25 @@ function withIgnored(
 }
 
 /**
- * What `value` is if the doc has it as a plain value. Its maps are in no container, so an id
- * they brought from elsewhere would make later edits go there.
+ * A copy of `value` for where the doc has a plain value. Its maps are in no container there, so
+ * an id they brought from elsewhere would make later edits go there. If `isFromState`, this
+ * returns `value` itself if it has no such id.
  */
-function withoutCids(value: unknown): unknown {
-    if (Array.isArray(value)) {
-        const items = value.map(withoutCids);
-        return items.some((item, i) => item !== value[i]) ? items : value;
+function toPlain(value: unknown, isFromState = false): unknown {
+    if (value instanceof Uint8Array) {
+        return isFromState ? value : new Uint8Array(value);
     }
-    if (!isObject(value)) return value;
-    let result = getCid(value) ? copyWithoutCid(value) : value;
-    for (const key of Object.keys(value)) {
-        const child = withoutCids(value[key]);
-        if (child === value[key]) continue;
-        if (result === value) result = copyWithoutCid(value);
-        result[key] = child;
-    }
-    return result;
+    const isList = Array.isArray(value);
+    if (!isList && !isObject(value)) return value;
+    let isChanged = !isFromState || !!getCid(value);
+    const entries = Object.entries(value).map(([key, before]) => {
+        const child = toPlain(before, isFromState);
+        isChanged ||= child !== before;
+        return [key, child] as const;
+    });
+    if (!isChanged) return value;
+    if (isList) return entries.map(([, child]) => child);
+    return copyWithoutCid(Object.fromEntries(entries));
 }
 
 function isBindable(item: unknown): boolean {

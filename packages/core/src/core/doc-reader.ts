@@ -120,8 +120,11 @@ export function readValue(
     options?: ReadOptions,
 ): unknown {
     if (isContainer(value)) return readContainer(value, slot, options);
-    const plain = restorePrototypes(value);
-    return options?.decode ? options.decode(slot, plain) : slot.decode(plain);
+    return decodeValue(restorePrototypes(value), slot, options);
+}
+
+function decodeValue(value: unknown, slot: Slot, options?: ReadOptions) {
+    return options?.decode ? options.decode(slot, value) : slot.decode(value);
 }
 
 /** The ids of the containers that the state shows, starting from its roots. */
@@ -212,7 +215,7 @@ function readNodeData(
     defineCidProperty(result, map.id);
     for (const key of Object.keys(json)) {
         if (slot.isOutsideDoc(key)) continue;
-        result[key] = slot.child(key).decode(json[key]);
+        result[key] = decodeValue(json[key], slot.child(key), options);
     }
     if (options.addDefaults) slot.addDefaults(result);
     return result;
