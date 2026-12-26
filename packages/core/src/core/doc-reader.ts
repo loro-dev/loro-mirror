@@ -12,6 +12,7 @@ import { Slot } from "./slot.js";
 import {
     defineCidProperty,
     getRootContainerByType,
+    hasTransform,
     isObject,
     isReservedKey,
     restorePrototypes,
@@ -22,7 +23,7 @@ type StateNode = { id: string; data: MapValue; children: StateNode[] };
 type ReadOptions = {
     /** Whether to show defaults for the fields that the doc lacks. */
     addDefaults: boolean;
-    /** Used instead of `slot.decode`. */
+    /** Used instead of `slot.decode`, also for a container where a transform is. */
     decode?: (slot: Slot, value: unknown) => unknown;
 };
 
@@ -119,7 +120,12 @@ export function readValue(
     slot: Slot,
     options?: ReadOptions,
 ): unknown {
-    if (isContainer(value)) return readContainer(value, slot, options);
+    if (isContainer(value)) {
+        // A transform is for plain values, but an old client may have stored this.
+        return options?.decode && hasTransform(slot.schema)
+            ? options.decode(slot, value)
+            : readContainer(value, slot, options);
+    }
     return decodeValue(restorePrototypes(value), slot, options);
 }
 
