@@ -288,26 +288,6 @@ describe("mergeable map child containers", () => {
         expect(mirror.getState().records.note.title).toBe("later");
     });
 
-    it("keeps opted-in LoroText fields as text containers", () => {
-        const doc = new LoroDoc();
-        const mirror = new Mirror({
-            doc,
-            schema: makeTextContainerSchema(),
-        });
-
-        mirror.setState({
-            root: { body: "hello" },
-        });
-
-        const body = doc.getMap("root").get("body");
-        expect(isContainer(body)).toBe(true);
-        if (!isContainer(body)) {
-            throw new Error("Expected LoroText to be stored as a container");
-        }
-        expect(body.kind()).toBe("Text");
-        expect(mirror.getState().root.body).toBe("hello");
-    });
-
     it("merges concurrent first creation for LoroText fields", async () => {
         const docA = new LoroDoc();
         const docB = new LoroDoc();

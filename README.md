@@ -445,7 +445,7 @@ const mySchema = schema({ outline: schema.LoroTree(node) });
     - **`initialState`**: partial state – merged with schema defaults and current doc JSON.
     - **`validateUpdates`**: boolean (default `true`) – validate new state against schema.
     - **`ignoreUnknownProperties`**: boolean (default `false`) – tolerate doc properties the schema does not declare (e.g. written by peers on a newer schema version): undeclared root keys are mirrored into state and `validateUpdates` no longer fails with `Unknown property`. State remains the source of truth — an unknown key removed from state is deleted from the doc as usual.
-    - **`debug`**: boolean (default `false`) – log diffs and applied changes.
+    - **`debug`**: boolean (default `false`) – has no effect; kept for compatibility.
     - **`checkStateConsistency`**: boolean (default `false`) – after non-ephemeral `setState` calls, assert the doc-backed base state equals the normalized `LoroDoc` snapshot plus the [defaults](#default-values--creation) of fields it lacks.
     - **`inferOptions`**: `{ defaultLoroText?: boolean; defaultMovableList?: boolean; mergeableMapChildContainers?: boolean }` – influence container-type inference and Map child-container creation.
 
@@ -461,7 +461,7 @@ const mySchema = schema({ outline: schema.LoroTree(node) });
     - **`tags`**: `string[] | undefined` – tags provided via `setState`.
 - `dispose()`: Unsubscribe internal listeners and clear subscribers. Ephemeral values that are not finalized are not written.
 - `checkStateConsistency()`: Manually trigger the consistency assertion described above.
-- `getContainerIds()`: Returns the set of registered Loro container IDs (advanced debugging aid).
+- `getContainerIds()`: Returns the ids of all containers in the doc that the state shows (debugging aid).
 
 #### Notes
 

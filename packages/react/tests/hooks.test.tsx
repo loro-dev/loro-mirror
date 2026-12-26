@@ -281,3 +281,29 @@ describe("unmounting", () => {
         expect(doc.toJSON().pos.x).toBe(9);
     });
 });
+
+describe("useLoroAction", () => {
+    it("updates the store with the arguments of the call", () => {
+        const { doc } = createStore();
+        const { LoroProvider, useLoroAction, useLoroSelector } =
+            createLoroContext(testSchema);
+        const { result } = renderHook(
+            () => ({
+                rename: useLoroAction((s, index: number, text: string) => {
+                    s.todos[index].text = text;
+                }),
+                first: useLoroSelector((s) => s.todos[0].text),
+            }),
+            {
+                wrapper: ({ children }) => (
+                    <LoroProvider doc={doc}>{children}</LoroProvider>
+                ),
+            },
+        );
+        act(() => {
+            result.current.rename(0, "c");
+        });
+        expect(result.current.first).toBe("c");
+        expect(doc.toJSON().todos[0]).toEqual({ text: "c", done: false });
+    });
+});

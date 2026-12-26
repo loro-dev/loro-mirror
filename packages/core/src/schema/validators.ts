@@ -15,7 +15,7 @@ import {
     RootSchemaType,
     SchemaType,
 } from "./types.js";
-import { copyPlain, getTransform, applyDecode } from "../core/utils.js";
+import { applyDecode, getTransform } from "../core/utils.js";
 import {
     NO_PREVIOUS,
     validate,
@@ -66,7 +66,9 @@ export function isRootSchemaType<T extends Record<string, RootFieldSchemaType>>(
  * Whether a schema subtree contains any `Ignore` field. Recursive schemas are
  * tolerated (each schema object is visited once).
  */
-export function schemaContainsIgnoreField(schema: SchemaType | undefined): boolean {
+export function schemaContainsIgnoreField(
+    schema: SchemaType | undefined,
+): boolean {
     const visited = new Set<SchemaType>();
     const walk = (s: SchemaType | undefined): boolean => {
         if (!s || visited.has(s)) return false;
@@ -283,4 +285,17 @@ export function createValueFromSchema<S extends SchemaType>(
 
     // For complex types, pass through as is
     return value as InferType<S>;
+}
+
+/** Copy arrays and plain objects, without undefined fields. Everything else, such as a Date, is shared. */
+function copyPlain(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(copyPlain);
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) {
+        return value;
+    }
+    return Object.fromEntries(
+        Object.entries(value)
+            .filter(([, item]) => item !== undefined)
+            .map(([key, item]) => [key, copyPlain(item)]),
+    );
 }

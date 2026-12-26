@@ -76,7 +76,7 @@ Trees are advanced usage; see Advanced: Trees at the end.
     - initialState: The shape of roots that the doc lacks, and the values of `Ignore` fields. Nothing is written to the doc, so other content is not used; write it with `setState`.
     - validateUpdates: Validate on `setState`
     - ignoreUnknownProperties: Tolerate doc properties the schema does not declare (e.g. written by newer schema versions): undeclared root keys are mirrored into state and `validateUpdates` no longer fails on `Unknown property`. State stays the source of truth — unknown keys removed from state are deleted from the doc as usual.
-    - debug: Verbose logging
+    - debug: Has no effect. Kept for compatibility
     - checkStateConsistency: Extra runtime check that the doc-backed base state still matches `toNormalizedJson(doc)`, plus the [defaults](#default-values) of fields the doc lacks, after non-ephemeral `setState` updates
     - inferOptions: `{ defaultLoroText?: boolean; defaultMovableList?: boolean; mergeableMapChildContainers?: boolean }` for container inference and Map child-container creation
 - Methods:
@@ -360,27 +360,16 @@ For more React patterns (selectors, actions, provider), see `packages/react/READ
 - `setState` accepts an updater that either mutates a draft or returns a new object — use whichever style you prefer.
 - Subscriptions receive `{ source: LORO | MIRROR | EPHEMERAL, tags?: string[] }`.
 
-### Streaming text implementation note
+### Streaming text
 
-Single-event updates to an existing string leaf copy only its ancestor path,
-preserving `$cid`, old snapshots and unchanged branch identities. A batch with a
-single list event takes the same path. Missing baselines,
-accessor/non-plain paths (including array subclasses), tree paths and structural/multi-event batches retain the
-general Immer path. Ordinary dense arrays copy validated data values directly;
-holes, extra keys, accessors or unusual descriptors retain descriptor copying.
-The check of an array happens once; copies of it are known to be ordinary.
-No getters, iterators or species constructors run during this copy. It remains
-O(ancestor width), not windowed reading; storage and public APIs do not change.
+A document event copies only the objects and lists on the path to what changed. All
+other branches of the state stay the same objects, and old snapshots stay as they were.
+The cost of a text event therefore depends on how wide its ancestors are, not on the size
+of the document.
 
-Run `pnpm --filter loro-mirror bench:single-text-event`. The synthetic benchmark
-warms each path and alternates five samples of 30 events, checking output equality.
-The general-path control adds an empty text event (its overhead is included).
-Set `TEXT_EVENT_BASELINE` to a module URL exporting `applyEventBatchToState` to
-compare a previous build on exactly the same single-event batches. Measurements
-exclude writes, startup and UI rendering. Tests collect callback results/errors
-and assert outside Wasm dispatch; corruption must fail the named test even when
-unhandled errors are ignored. Array tests preserve descriptors and sharing without
-depending on wall-clock thresholds.
+`pnpm --filter loro-mirror bench:single-text-event` measures how long such events take to
+apply, without writes, startup and UI rendering. Set `TEXT_EVENT_BASELINE` to the `dist`
+directory of another build to compare with it.
 
 ## License
 

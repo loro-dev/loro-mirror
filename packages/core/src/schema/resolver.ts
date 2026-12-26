@@ -1,5 +1,4 @@
 import {
-    ContainerSchemaType,
     LoroMapSchema,
     LoroMapSchemaWithCatchall,
     RootFieldSchemaType,
@@ -13,15 +12,16 @@ type MapSchemaWithCatchallRecord = LoroMapSchemaWithCatchall<
     Record<string, SchemaType>,
     SchemaType
 >;
-type MapLikeSchema = RootSchemaRecord | MapSchemaRecord | MapSchemaWithCatchallRecord;
+type MapLikeSchema =
+    | RootSchemaRecord
+    | MapSchemaRecord
+    | MapSchemaWithCatchallRecord;
 
-export function getMapFieldSchema(
-    schema: MapLikeSchema | undefined,
+function getMapFieldSchema(
+    schema: MapLikeSchema,
     key: string,
 ): SchemaType | undefined {
-    if (!schema) return undefined;
-
-    if (Object.prototype.hasOwnProperty.call(schema.definition, key)) {
+    if (Object.hasOwn(schema.definition, key)) {
         return schema.definition[key];
     }
 
@@ -32,6 +32,10 @@ export function getMapFieldSchema(
     return undefined;
 }
 
+/**
+ * The schema of what a container has at `childKey`: a field of a map, any item of a
+ * list, or the data of any node of a tree.
+ */
 export function getChildSchema(
     schema: SchemaType | undefined,
     childKey?: string | number,
@@ -49,25 +53,6 @@ export function getChildSchema(
             return schema.itemSchema;
         case "loro-tree":
             return schema.nodeSchema;
-        default:
-            return undefined;
-    }
-}
-
-export function getChildContainerSchema(
-    schema: SchemaType | undefined,
-    childKey?: string | number,
-): ContainerSchemaType | undefined {
-    const childSchema = getChildSchema(schema, childKey);
-    if (!childSchema) return undefined;
-
-    switch (childSchema.type) {
-        case "loro-map":
-        case "loro-list":
-        case "loro-movable-list":
-        case "loro-text":
-        case "loro-tree":
-            return childSchema;
         default:
             return undefined;
     }

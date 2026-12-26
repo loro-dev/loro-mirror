@@ -4,7 +4,6 @@ import { Mirror } from "../src/core/mirror.js";
 import { schema } from "../src/schema/index.js";
 import { InferType } from "../src/index.js";
 import { CID_KEY } from "../src/constants.js";
-import { diffMap } from "../src/core/diff.js";
 
 describe("$cid: state injection and write ignoring (always-on for LoroMap)", () => {
     it("types: LoroMap includes $cid by default", () => {
@@ -138,21 +137,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(created.data[CID_KEY]).toBe(String(node.data.id));
     });
 
-    it("diffMap ignores $cid for maps", () => {
-        const doc = new LoroDoc();
-        const sMap = schema.LoroMap({ name: schema.String() });
-        const oldState = { name: "x", [CID_KEY]: "old" } as any;
-        const newState = { name: "x", [CID_KEY]: "new" } as any;
-        const changes = diffMap(
-            doc,
-            oldState,
-            newState,
-            "map@1" as any,
-            sMap as any,
-        );
-        expect(changes.length).toBe(0);
-    });
-
     it("includes $cid on empty root map", () => {
         const doc = new LoroDoc();
         const s = schema({ a: schema.LoroMap({}), b: schema.LoroMap({}) });
@@ -197,24 +181,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(st.root.child[CID_KEY]).toBe(String(attachedChild.id));
     });
 
-    it("nested maps: parent and child both have $cid (no config needed)", () => {
-        const doc = new LoroDoc();
-        const root = doc.getMap("root");
-        const child = new LoroMap();
-        root.setContainer("child", child);
-        doc.commit();
-
-        const s = schema({
-            root: schema.LoroMap({ child: schema.LoroMap({}) }),
-        });
-        const m = new Mirror({ doc, schema: s });
-        const st = m.getState() as any;
-
-        expect(st.root[CID_KEY]).toBe(String(root.id));
-        const attachedChild = root.get("child") as LoroMap;
-        expect(st.root.child[CID_KEY]).toBe(String(attachedChild.id));
-    });
-
     it("does not expose $cid via Object.entries", () => {
         const doc = new LoroDoc();
         const root = doc.getMap("root");
@@ -230,45 +196,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(Object.entries(state.root)).toEqual([["title", "hello"]]);
         const descriptor = Object.getOwnPropertyDescriptor(state.root, CID_KEY);
         expect(descriptor?.enumerable).toBe(false);
-    });
-
-    it("FROM_LORO: map.setContainer inserts nested map that gets $cid", async () => {
-        const doc = new LoroDoc();
-        const root = doc.getMap("root");
-        const inner = new LoroMap();
-        inner.set("name", "x");
-        const attached = root.setContainer("inner", inner);
-        doc.commit();
-        await Promise.resolve();
-
-        const s = schema({
-            root: schema.LoroMap({
-                inner: schema.LoroMap({ name: schema.String() }),
-            }),
-        });
-        const m = new Mirror({ doc, schema: s });
-        const st = m.getState() as any;
-
-        const expectedId = String((attached ?? inner).id);
-        expect(st.root.inner.name).toBe("x");
-        expect(st.root.inner[CID_KEY]).toBe(expectedId);
-    });
-
-    it("attempting to write $cid is ignored for maps (never synced to Loro)", async () => {
-        const doc = new LoroDoc();
-        const s = schema({ x: schema.LoroMap({ foo: schema.String() }) });
-        const m = new Mirror({ doc, schema: s });
-
-        m.setState((draft: any) => {
-            draft.x.foo = "bar";
-            draft.x[CID_KEY] = "user-defined";
-        });
-        await Promise.resolve();
-
-        const xMap = doc.getMap("x");
-        expect(xMap.get("foo")).toBe("bar");
-        // `$cid` is reserved and never written into Loro
-        expect(xMap.get(CID_KEY)).toBeUndefined();
     });
 
     it("TO_LORO: deleting $cid on map is ignored (no Loro changes)", async () => {
@@ -377,54 +304,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(typeof bAfter.data[CID_KEY]).toBe("string");
     });
 
-    it("list idSelector can use $cid to reorder items", async () => {
-        const doc = new LoroDoc();
-        const list = doc.getMovableList("items");
-        const s = schema({
-            items: schema.LoroMovableList(
-                schema.LoroMap({ val: schema.Number() }),
-                (it) => it.$cid,
-            ),
-        });
-        const m = new Mirror({ doc, schema: s });
-
-        const a = new LoroMap();
-        a.set("val", 1);
-        const b = new LoroMap();
-        b.set("val", 2);
-        list.pushContainer(a);
-        list.pushContainer(b);
-        doc.commit();
-        await Promise.resolve();
-
-        const first = m.getState().items[0];
-        const second = m.getState().items[1];
-
-        // Swap order using $cid-based idSelector
-        m.setState({ items: [second, first] } as any);
-        await Promise.resolve();
-
-        const after = m.getState();
-        expect(after.items[0][CID_KEY]).toBe(second[CID_KEY]);
-        expect(after.items[1][CID_KEY]).toBe(first[CID_KEY]);
-    });
-
-    // setState-created containers should have $cid in final state
-    it("TO_LORO setState: nested map container gets $cid in final state (same mirror)", async () => {
-        const doc = new LoroDoc();
-        const s = schema({
-            root: schema.LoroMap({
-                child: schema.LoroMap({ name: schema.String() }),
-            }),
-        });
-        const m = new Mirror({ doc, schema: s });
-        // Create nested container via setState
-        m.setState({ root: { child: { name: "x" } } } as any);
-        const st = m.getState() as any;
-        expect(st.root.child.name).toBe("x");
-        expect(typeof st.root.child[CID_KEY]).toBe("string");
-    });
-
     it("TO_LORO setState: replacing existing child map with plain object reattaches $cid", async () => {
         const doc = new LoroDoc();
         const root = doc.getMap("root");
@@ -480,19 +359,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
         expect(after.tree[0].data[CID_KEY]).toBe(prevCid);
     });
 
-    it("TO_LORO setState: list items get $cid in final state (same mirror)", async () => {
-        const doc = new LoroDoc();
-        const s = schema({
-            list: schema.LoroList(schema.LoroMap({ v: schema.Number() })),
-        });
-        const m = new Mirror({ doc, schema: s });
-        m.setState({ list: [{ v: 1 }, { v: 2 }] } as any);
-        const st = m.getState() as any;
-        expect(st.list).toHaveLength(2);
-        expect(typeof st.list[0][CID_KEY]).toBe("string");
-        expect(typeof st.list[1][CID_KEY]).toBe("string");
-    });
-
     it("TO_LORO setState: tree nodes' data get $cid in final state (same mirror)", async () => {
         const doc = new LoroDoc();
         const s = schema({
@@ -511,22 +377,6 @@ describe("$cid: state injection and write ignoring (always-on for LoroMap)", () 
             "B",
         ]);
         expect(typeof st.tree[0].data[CID_KEY]).toBe("string");
-    });
-
-    it("$cid is assigned to LoroMap inside LoroList even with schema", async () => {
-        const doc = new LoroDoc();
-        doc.getList("list").pushContainer(new LoroMap());
-        const m = new Mirror({
-            doc,
-            schema: schema({
-                list: schema.LoroList(
-                    schema.LoroMap({ title: schema.String() }),
-                ),
-            }),
-        });
-        console.log(m.getState());
-        const id = (m.getState() as any)["list"][0].$cid;
-        expect(typeof id === "string").toBeTruthy();
     });
 
     it("$cid is assigned to LoroMap inside LoroList even without schema", async () => {

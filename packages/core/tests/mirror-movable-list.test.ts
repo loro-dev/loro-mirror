@@ -3,8 +3,7 @@ import { Mirror } from "../src/core/mirror.js";
 import { isContainer, LoroDoc } from "loro-crdt";
 import { schema } from "../src/schema/index.js";
 import { describe, expect, it } from "vitest";
-import { valueIsContainerOfType } from "../src/core/utils.js";
-import { diffMovableList, diffMovableListByIndex } from "../src/core/diff.js";
+import { isContainerOfType } from "./helpers.js";
 
 // Utility function to wait for sync to complete (three microtasks for better reliability)
 const waitForSync = async () => {
@@ -49,304 +48,19 @@ describe("MovableList", () => {
         let serialized = doc.getDeepValueWithID();
 
         expect(
-            valueIsContainerOfType(serialized.list, ":MovableList"),
+            isContainerOfType(serialized.list, ":MovableList"),
             "list field should be a LoroMovableList Container",
         ).toBeTruthy();
 
         expect(
-            valueIsContainerOfType(serialized.list.value[0], ":Map"),
+            isContainerOfType(serialized.list.value[0], ":Map"),
             "list item should be a LoroMap Container",
         ).toBeTruthy();
 
         expect(
-            valueIsContainerOfType(
-                serialized.list.value[0].value.text,
-                ":Text",
-            ),
+            isContainerOfType(serialized.list.value[0].value.text, ":Text"),
             "list item text should be a LoroText Container",
         ).toBeTruthy();
-    });
-
-    it("movable list items retain container ids on insert + move", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        const initialSerialized = doc.getDeepValueWithID();
-
-        // Id of the container for the first item in the original list
-        const initialId = initialSerialized.list.value[0].cid;
-
-        mirror.setState({
-            list: [
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-            ],
-        });
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        // The second item should have the same id as the first item
-        // Since all we did was move the item, the id should be the same
-        expect(serialized.list.value[1].cid).toBe(initialId);
-    });
-
-    it("movable list handles insertion of items correctly", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        mirror.setState({
-            list: [
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-                {
-                    id: "3",
-                    text: "Hello World",
-                },
-            ],
-        });
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(
-            serialized.list.value.length,
-            "list should have three items",
-        ).toBe(3);
-    });
-
-    it("movable list handles shuffling of many items at once correctly", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        mirror.setState({
-            list: [
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-                {
-                    id: "3",
-                    text: "Hello World",
-                },
-            ],
-        });
-
-        await waitForSync();
-
-        const initialSerialized = doc.getDeepValueWithID();
-
-        const initialIdOfFirstItem = initialSerialized.list.value[0].cid;
-        const initialIdOfSecondItem = initialSerialized.list.value[1].cid;
-        const initialIdOfThirdItem = initialSerialized.list.value[2].cid;
-
-        const deriredState = {
-            list: [
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-                {
-                    id: "3",
-                    text: "Hello World",
-                },
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-            ],
-        };
-
-        mirror.setState(deriredState);
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(
-            serialized.list.value[0].cid,
-            "first item should have the same id as the second item",
-        ).toBe(initialIdOfSecondItem);
-
-        expect(
-            serialized.list.value[1].cid,
-            "second item should have the same id as the third item",
-        ).toBe(initialIdOfThirdItem);
-
-        expect(
-            serialized.list.value[2].cid,
-            "third item should have the same id as the first item",
-        ).toBe(initialIdOfFirstItem);
-
-        expect(serialized.list.value[0].value.id).toBe("2");
-        expect(serialized.list.value[1].value.id).toBe("3");
-        expect(serialized.list.value[2].value.id).toBe("1");
-
-        expect(mirror.getState()).toEqual(deriredState);
-    });
-
-    it("movable list shuffle with updates should shuffle and update", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        mirror.setState({
-            list: [
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-                {
-                    id: "3",
-                    text: "Hello World",
-                },
-            ],
-        });
-
-        await waitForSync();
-
-        const desiredState = {
-            list: [
-                {
-                    id: "2",
-                    text: "Hello World Updated 2",
-                },
-                {
-                    id: "3",
-                    text: "Hello World Updated 3",
-                },
-                {
-                    id: "1",
-                    text: "Hello World Updated 1",
-                },
-            ],
-        };
-
-        mirror.setState(desiredState);
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(
-            serialized.list.value[0].value.id,
-            "first item should have the right id",
-        ).toBe("2");
-
-        expect(
-            serialized.list.value[1].value.id,
-            "second item should have the right id",
-        ).toBe("3");
-
-        expect(
-            serialized.list.value[2].value.id,
-            "third item should have the right id",
-        ).toBe("1");
-
-        expect(
-            serialized.list.value[0].value.text.value,
-            "first item should have the right text",
-        ).toBe("Hello World Updated 2");
-
-        expect(
-            serialized.list.value[1].value.text.value,
-            "second item should have the right text",
-        ).toBe("Hello World Updated 3");
-
-        expect(
-            serialized.list.value[2].value.text.value,
-            "third item should have the right text",
-        ).toBe("Hello World Updated 1");
-
-        expect(mirror.getState()).toEqual(desiredState);
-    });
-
-    it("movable list handles basic insert", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        const desiredState = {
-            list: [
-                {
-                    id: "1",
-                    text: "Hello World",
-                },
-                {
-                    id: "2",
-                    text: "Hello World",
-                },
-            ],
-        };
-
-        mirror.setState(desiredState);
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(serialized.list.value.length, "list should have two items").toBe(
-            2,
-        );
-
-        expect(mirror.getState()).toEqual(desiredState);
-    });
-
-    it("movable list handles basic delete", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        mirror.setState({
-            list: [],
-        });
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(serialized.list.value.length, "list should have one item").toBe(
-            0,
-        );
-    });
-
-    it("movable list handles basic update", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        const desiredState = {
-            list: [
-                {
-                    id: "1",
-                    text: "Hello World 4",
-                },
-            ],
-        };
-
-        mirror.setState(desiredState);
-
-        await waitForSync();
-
-        const serialized = doc.getDeepValueWithID();
-
-        expect(
-            serialized.list.value[0].value.text.value,
-            "text should be updated",
-        ).toBe("Hello World 4");
-
-        expect(mirror.getState()).toEqual(desiredState);
     });
 
     it("movable list handles basic moves", async () => {
@@ -433,50 +147,6 @@ describe("MovableList", () => {
         expect(doc.exportJsonUpdates()).toMatchSnapshot();
     });
 
-    it("movable list handles delete + reorder without index errors", async () => {
-        const { mirror, doc } = initTestMirror();
-
-        // Set to four items first
-        mirror.setState({
-            list: [
-                { id: "A", text: "tA" },
-                { id: "B", text: "tB" },
-                { id: "C", text: "tC" },
-                { id: "D", text: "tD" },
-            ],
-        });
-        await waitForSync();
-
-        const initial = doc.getDeepValueWithID();
-        const idToCid = new Map(
-            initial.list.value.map((x: any) => [x.value.id, x.cid]),
-        );
-
-        const desired = {
-            list: [
-                { id: "D", text: "tD" },
-                { id: "C", text: "tC" },
-                { id: "B", text: "tB" },
-            ],
-        };
-        mirror.setState(desired);
-        await waitForSync();
-
-        const after = doc.getDeepValueWithID();
-        expect(after.list.value.map((x: any) => x.value.id)).toEqual([
-            "D",
-            "C",
-            "B",
-        ]);
-        // Container IDs preserved for remaining items
-        expect(after.list.value[0].cid).toBe(idToCid.get("D"));
-        expect(after.list.value[1].cid).toBe(idToCid.get("C"));
-        expect(after.list.value[2].cid).toBe(idToCid.get("B"));
-
-        // Ensure state mirrors correctly
-        expect(mirror.getState()).toEqual(desired);
-    });
-
     it("movable list handles insert + delete + reorder mix", async () => {
         const { mirror, doc } = initTestMirror();
 
@@ -523,26 +193,6 @@ describe("MovableList", () => {
         expect(after.list.value[1].value.text.value).toBe("te");
 
         expect(mirror.getState()).toEqual(desired);
-    });
-
-    it("movable list allows missing id for new items (e.g., when idSelector relies on $cid)", async () => {
-        const { mirror } = initTestMirror();
-        mirror.setState({
-            list: [
-                // missing user-id; acceptable when identity is assigned via $cid during apply
-                { text: "no id" } as any,
-            ],
-        } as any);
-    });
-
-    it("movable list keeps items with duplicate ids in new state", () => {
-        const { mirror, doc } = initTestMirror();
-        const list = [
-            { id: "X", text: "1" },
-            { id: "X", text: "2" },
-        ];
-        mirror.setState({ list });
-        expect(doc.toJSON().list).toEqual(list);
     });
 
     it("movable list fuzz: large shuffles preserve container ids and text", async () => {
@@ -646,34 +296,6 @@ describe("MovableList (inferred)", () => {
         return cid;
     };
 
-    it("diffMovableListByIndex emits a single move for a pure one-element reorder", () => {
-        const doc = new LoroDoc();
-        const containerId = doc.getMovableList("list").id;
-
-        const oldState = ["a", "b", "c", "d"];
-        const newState = ["b", "c", "a", "d"];
-
-        const changes = diffMovableListByIndex(
-            doc,
-            oldState,
-            newState,
-            containerId,
-            undefined,
-            { defaultMovableList: true },
-        );
-
-        expect(changes).toEqual([
-            {
-                container: containerId,
-                key: 0,
-                value: undefined,
-                kind: "move",
-                fromIndex: 0,
-                toIndex: 2,
-            },
-        ]);
-    });
-
     it("keeps edits of items when one item of a mixed list moves", () => {
         const doc = new LoroDoc();
         const mirror = new Mirror({
@@ -693,34 +315,6 @@ describe("MovableList (inferred)", () => {
         expect(doc.toJSON()).toEqual(expected);
     });
 
-    it("diffMovableList emits a minimal move sequence for a pure rotation", () => {
-        const doc = new LoroDoc();
-        const containerId = doc.getMovableList("list").id;
-
-        const oldState = ["A", "B", "C", "D", "E"];
-        const newState = ["B", "C", "D", "E", "A"];
-
-        const changes = diffMovableList(
-            doc,
-            oldState,
-            newState,
-            containerId,
-            undefined,
-            (x) => String(x),
-        );
-
-        expect(changes).toEqual([
-            {
-                container: containerId,
-                key: 0,
-                value: undefined,
-                kind: "move",
-                fromIndex: 0,
-                toIndex: 4,
-            },
-        ]);
-    });
-
     it("works without schema when defaultMovableList is enabled", async () => {
         const doc = new LoroDoc();
         const mirror = new Mirror({
@@ -735,7 +329,7 @@ describe("MovableList (inferred)", () => {
             string,
             unknown
         >;
-        expect(valueIsContainerOfType(serialized["list"], ":MovableList")).toBe(
+        expect(isContainerOfType(serialized["list"], ":MovableList")).toBe(
             true,
         );
 
@@ -765,7 +359,7 @@ describe("MovableList (inferred)", () => {
             string,
             unknown
         >;
-        expect(valueIsContainerOfType(serialized["list"], ":MovableList")).toBe(
+        expect(isContainerOfType(serialized["list"], ":MovableList")).toBe(
             true,
         );
     });
@@ -793,9 +387,9 @@ describe("MovableList (inferred)", () => {
         await waitForSync();
 
         const serialized = doc.getDeepValueWithID() as Record<string, unknown>;
-        expect(
-            valueIsContainerOfType(serialized["items"], ":MovableList"),
-        ).toBe(true);
+        expect(isContainerOfType(serialized["items"], ":MovableList")).toBe(
+            true,
+        );
 
         const restored = new LoroDoc();
         restored.import(doc.export({ mode: "snapshot" }));

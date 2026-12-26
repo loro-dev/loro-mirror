@@ -11,14 +11,11 @@ import {
     type TreeID,
 } from "loro-crdt";
 import { CID_KEY } from "../constants.js";
-import { isLoroTreeSchema, type SchemaType } from "../schema/index.js";
-import { getChildSchema } from "../schema/resolver.js";
-import { findChangedRange, getItemSet } from "./list-pairing.js";
-import { getMissingFields } from "./missing-fields.js";
+import { findChangedRange, getItemSet } from "./list-plan.js";
+import type { Slot } from "./slot.js";
 import { childrenOf, matchTreeNodes, type TreeNodeInput } from "./tree-plan.js";
 import {
     containerIdToContainerType,
-    copyPlain,
     defineCidProperty,
     getOwn,
     isObject,
@@ -43,12 +40,12 @@ export function bindContainerIds<T>(
     doc: LoroDoc,
     previous: T,
     next: T,
-    schema: SchemaType | undefined,
+    root: Slot,
 ): T {
     if (next === previous || !isObject(next)) return next;
     const old = isObject(previous) ? previous : {};
     const rootIds: Record<string, ContainerID> = doc.getShallowValue();
-    return bindFields(next, old, schema, (key) => {
+    return bindFields(next, old, root, (key) => {
         const id = getOwn(rootIds, key) as ContainerID | undefined;
         return id && doc.getContainerById(id);
     }) as T;
@@ -57,21 +54,21 @@ export function bindContainerIds<T>(
         container: Container,
         value: unknown,
         old: unknown,
-        schema: SchemaType | undefined,
+        slot: Slot,
     ): unknown {
         switch (container.kind()) {
             case "Map":
-                return bindMap(container.id, value, old, schema);
+                return bindMap(container.id, value, old, slot);
             case "List":
             case "MovableList":
                 return bindList(
                     container as LoroList | LoroMovableList,
                     value,
                     old,
-                    schema,
+                    slot,
                 );
             case "Tree":
-                return bindTree(container as LoroTree, value, old, schema);
+                return bindTree(container as LoroTree, value, old, slot);
             default:
                 return value;
         }
@@ -85,7 +82,7 @@ export function bindContainerIds<T>(
     function bindFields(
         value: Record<string, unknown>,
         old: Record<string, unknown> | undefined,
-        schema: SchemaType | undefined,
+        slot: Slot,
         getChild: (key: string) => unknown,
     ): Record<string, unknown> {
         let result: Record<string, unknown> | undefined;
@@ -97,8 +94,8 @@ export function bindContainerIds<T>(
             }
             if (!child || typeof child !== "object") continue;
             if (old && child === getOwn(old, key)) continue;
-            const childSchema = getChildSchema(schema, key);
-            if (childSchema?.type === "ignore") continue;
+            const childSlot = slot.child(key);
+            if (childSlot.isIgnored) continue;
             let bound: unknown;
             if (Array.isArray(child) && !child.some(isBindable)) {
                 // Nothing in it has an id, so do not look for its container.
@@ -106,7 +103,7 @@ export function bindContainerIds<T>(
             } else {
                 const container = getChild(key);
                 if (!isContainer(container)) continue;
-                bound = bind(container, child, getOwn(old, key), childSchema);
+                bound = bind(container, child, getOwn(old, key), childSlot);
             }
             if (bound === child) continue;
             (result ??= copyWithoutCid(value))[key] = bound;
@@ -118,21 +115,22 @@ export function bindContainerIds<T>(
         id: ContainerID,
         value: unknown,
         old: unknown,
-        schema: SchemaType | undefined,
+        slot: Slot,
     ): unknown {
         if (!isObject(value)) return value;
         const known = isObject(old) && old[CID_KEY] === id ? old : undefined;
         if (value === known) return value;
         // Most maps hold no containers, so do not get the map up front.
         let map: LoroMap | undefined;
-        const bound = bindFields(value, known, schema, (key) => {
+        const bound = bindFields(value, known, slot, (key) => {
             map ??= doc.getContainerById(id) as LoroMap | undefined;
             return map?.get(key);
         });
-        const missing = getMissingFields(bound, schema);
-        if (bound[CID_KEY] === id && !missing) return bound;
+        const isComplete =
+            hasLockedCid(bound, id) && !slot.lacksDefaults(bound);
+        if (isComplete) return bound;
         const result = bound === value ? copyWithoutCid(value) : bound;
-        if (missing) Object.assign(result, missing);
+        slot.addDefaults(result);
         defineCidProperty(result, id);
         return result;
     }
@@ -141,12 +139,12 @@ export function bindContainerIds<T>(
         list: LoroList | LoroMovableList,
         value: unknown,
         old: unknown,
-        schema: SchemaType | undefined,
+        slot: Slot,
     ): unknown {
         if (!Array.isArray(value)) return value;
-        const itemSchema = getChildSchema(schema);
+        const itemSlot = slot.child();
         const result: unknown[] = [...value];
-        if (itemSchema?.type === "ignore") return result;
+        if (itemSlot.isIgnored) return result;
         const oldItems: unknown[] = Array.isArray(old) ? old : [];
         const { start, newEnd: end } = findChangedRange(oldItems, value);
         if (!value.slice(start, end).some(isBindable)) return result;
@@ -170,11 +168,11 @@ export function bindContainerIds<T>(
             if (cidOf(item) === id && known.has(item)) continue;
             let bound: unknown;
             if (containerIdToContainerType(id) === "Map") {
-                bound = bindMap(id, item, undefined, itemSchema);
+                bound = bindMap(id, item, undefined, itemSlot);
             } else {
                 const container = doc.getContainerById(id);
                 if (!container) continue;
-                bound = bind(container, item, undefined, itemSchema);
+                bound = bind(container, item, undefined, itemSlot);
             }
             result[i] = bound;
         }
@@ -185,7 +183,7 @@ export function bindContainerIds<T>(
         tree: LoroTree,
         value: unknown,
         old: unknown,
-        schema: SchemaType | undefined,
+        slot: Slot,
     ): unknown {
         if (!Array.isArray(value)) return value;
         const oldById = new Map<string, TreeNodeInput>();
@@ -227,7 +225,12 @@ export function bindContainerIds<T>(
                     | undefined;
                 if (!id) return node;
                 const boundChildren = bindLevel(children, id);
-                const data = bindNodeData(id, node.data, oldNode?.data, schema);
+                const data = bindMap(
+                    treeNodeDataId(id),
+                    node.data ?? {},
+                    oldNode?.data,
+                    slot.child(),
+                );
                 const isUnchanged =
                     node === oldNode &&
                     data === node.data &&
@@ -240,18 +243,6 @@ export function bindContainerIds<T>(
         };
         return bindLevel(matched);
     }
-
-    function bindNodeData(
-        id: TreeID,
-        data: unknown,
-        old: unknown,
-        schema: SchemaType | undefined,
-    ): unknown {
-        // Without a schema, node data does not carry a `$cid`.
-        if (old !== undefined && data === old) return data;
-        if (!isLoroTreeSchema(schema)) return copyPlain(data ?? {});
-        return bindMap(treeNodeDataId(id), data ?? {}, old, schema.nodeSchema);
-    }
 }
 
 function isBindable(item: unknown): boolean {
@@ -260,6 +251,15 @@ function isBindable(item: unknown): boolean {
 
 function cidOf(item: unknown): unknown {
     return isObject(item) ? item[CID_KEY] : undefined;
+}
+
+/**
+ * Whether `map` has this id the way `defineCidProperty` sets it. If not, it was copied
+ * by the caller or by Immer, and its `$cid` could be modified.
+ */
+function hasLockedCid(map: Record<string, unknown>, id: ContainerID): boolean {
+    const descriptor = Object.getOwnPropertyDescriptor(map, CID_KEY);
+    return descriptor?.value === id && !descriptor.configurable;
 }
 
 /** Id of the map that holds the data of a tree node. */

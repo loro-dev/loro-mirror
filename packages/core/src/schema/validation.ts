@@ -1,5 +1,5 @@
 import { CID_KEY } from "../constants.js";
-import { findChangedRange, getItemSet } from "../core/list-pairing.js";
+import { findChangedRange, getItemSet } from "../core/list-plan.js";
 import { applyEncode, getOwn, getTransform, isObject } from "../core/utils.js";
 import type { BaseSchemaType, LoroTreeSchema, SchemaType } from "./types.js";
 import {

@@ -1,4 +1,4 @@
-import { longestIncreasingSubsequence } from "./lis.js";
+import { longestIncreasingSubsequence } from "./list-plan.js";
 
 export type TreeNodeInput = {
     id?: unknown;

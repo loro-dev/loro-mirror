@@ -9,5 +9,5 @@ export type {
     SubscriberCallback,
     UpdateMetadata,
     InferContainerOptions,
-    RootInitialValue
+    RootInitialValue,
 } from "./mirror.js";

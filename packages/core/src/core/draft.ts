@@ -1,14 +1,21 @@
-import { isDraft, original } from "immer";
+import { Immer, isDraft, original, setAutoFreeze } from "immer";
 import type { ContainerID, LoroDoc, LoroMap } from "loro-crdt";
 import { CID_KEY } from "../constants.js";
-import {
-    isLoroMapSchema,
-    isLoroTreeSchema,
-    isRootSchemaType,
-    type SchemaType,
-} from "../schema/index.js";
-import { getChildSchema } from "../schema/resolver.js";
-import { getFieldDefault } from "./missing-fields.js";
+import type { Slot } from "./slot.js";
+import { isObject } from "./utils.js";
+
+// Mirror itself accepts frozen values and does not need this. It stays because it is
+// observable: the host application's own `produce` would start to freeze its results,
+// including any part of the mirrored state in them.
+setAutoFreeze(false);
+
+/**
+ * By default, Immer only copies enumerable properties, so every map that an updater
+ * touches would lose its `$cid`, and a list item without it looks like another item: it
+ * would be replaced instead of edited. This is an instance of our own, because the
+ * global setting would also change the host application's own use of Immer.
+ */
+const immer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
 
 /**
  * Fields that an updater assigned although the doc lacks them, by the map of the
@@ -17,29 +24,43 @@ import { getFieldDefault } from "./missing-fields.js";
 export type AssignedFields = ReadonlyMap<object, ReadonlySet<string>>;
 
 /**
- * Wrap an Immer draft of the state, to learn which fields are assigned the
- * default that they already show. Immer takes that for no change, but such a
- * field is not in the doc yet, and the caller wants it to be.
+ * Run an updater of `setState` on `state`, which is not modified. `root` is the slot of
+ * the state, and `doc` must be at the version of it.
  *
- * Everything else is passed on to the draft. Use `unwrapDraft` on what comes back
- * from the updater.
+ * Immer takes it for no change if a field is assigned the default that it already shows.
+ * But such a field is not in the doc yet, and the caller wants it to be, so `assigned`
+ * tells which ones there are.
  */
-export function trackAssignments<T extends object>(
-    draft: T,
-    schema: SchemaType,
+export function runUpdater<T extends object>(
+    state: T,
+    updater: (draft: T) => unknown,
+    root: Slot,
     doc: LoroDoc,
-): { tracked: T; assigned: AssignedFields } {
+): { next: T; assigned: AssignedFields } {
     const session: Session = {
         doc,
         assigned: new Map(),
         wrappers: new WeakMap(),
     };
-    const tracked = wrap(draft, getShape(schema), session, undefined, "") as T;
-    return { tracked, assigned: session.assigned };
+    const next = immer.produce(state, (draft: unknown) => {
+        const wrapper = wrap(draft, root, session, undefined, "") as T;
+        const result = unwrapDraft(updater(wrapper));
+        if (isPromiseLike(result)) {
+            // It goes on with a draft that is revoked by then.
+            result.then(undefined, () => {});
+            throw new Error(
+                "The updater passed to setState must not be async. Await first, then call setState.",
+            );
+        }
+        // Anything else is the value of an expression, such as the new length in
+        // `s => s.list.push(item)`.
+        if (isObject(result) && result !== draft) return result;
+    });
+    return { next, assigned: session.assigned };
 }
 
 /** The draft that a wrapper stands for, or any other value as it is. */
-export function unwrapDraft(value: unknown): unknown {
+function unwrapDraft(value: unknown): unknown {
     if (!isObjectValue(value)) return value;
     return (value as { [DRAFT]?: unknown })[DRAFT] ?? value;
 }
@@ -56,12 +77,12 @@ const CHANGED = Symbol("changed");
 
 function wrap(
     value: unknown,
-    shape: Shape | undefined,
+    slot: Slot,
     session: Session,
     parent: Wrapper | undefined,
     key: string,
 ): unknown {
-    if (!shape || !isObjectValue(value)) return value;
+    if (!isObjectValue(value) || !slot.hasMaps) return value;
     const known = session.wrappers.get(value);
     if (known) return known;
     // Only drafts can be edited in place. What the updater created itself is new,
@@ -71,7 +92,7 @@ function wrap(
     // not contradict fixed properties of its target.
     const wrapper = new Proxy<object>(
         Array.isArray(value) ? [] : {},
-        new Wrapper(value, shape, session, parent, key),
+        new Wrapper(value, slot, session, parent, key),
     );
     session.wrappers.set(value, wrapper);
     return wrapper;
@@ -83,7 +104,7 @@ type Callback = (this: unknown, ...args: unknown[]) => unknown;
 class Wrapper implements ProxyHandler<object> {
     constructor(
         private readonly draft: object,
-        private readonly shape: Shape,
+        private readonly slot: Slot,
         private readonly session: Session,
         private readonly parent: Wrapper | undefined,
         /** Where the parent has this. */
@@ -104,12 +125,11 @@ class Wrapper implements ProxyHandler<object> {
 
     set(_: object, key: PropertyKey, value: unknown): boolean {
         const next = unwrapDraft(value);
-        const { schema } = this.shape;
-        if (typeof key === "string" && isLoroMapSchema(schema)) {
+        if (typeof key === "string") {
             if (isObjectValue(next)) {
                 this.markAssigned(key);
             } else if (
-                Object.is(next, getFieldDefault(schema, key)) &&
+                Object.is(next, this.slot.getDefault(key)) &&
                 this.markAssigned(key)
             ) {
                 // Immer ignores an equal value, so make it see a change.
@@ -162,7 +182,7 @@ class Wrapper implements ProxyHandler<object> {
     private wrapChild(key: string, value: unknown): unknown {
         // Most values are primitives, so check that first.
         return isObjectValue(value)
-            ? wrap(value, this.shape.getChild(key), this.session, this, key)
+            ? wrap(value, this.slot.member(key), this.session, this, key)
             : value;
     }
 
@@ -232,14 +252,9 @@ class Wrapper implements ProxyHandler<object> {
 
     /** Returns whether the doc lacks the field, so that it has to be written. */
     private markAssigned(key: string): boolean {
-        const { schema, isTreeNode } = this.shape;
-        if (isTreeNode || !isLoroMapSchema(schema)) {
-            this.parent?.markAssigned(this.key);
-            return false;
-        }
         const base = original(this.draft) as { [CID_KEY]?: ContainerID };
         if (!Object.hasOwn(base, key)) return false;
-        if (getFieldDefault(schema, key) === undefined) return false;
+        if (this.slot.getDefault(key) === undefined) return false;
         const id = base[CID_KEY];
         const { doc, assigned } = this.session;
         const map = id && (doc.getContainerById(id) as LoroMap | undefined);
@@ -257,57 +272,8 @@ function isObjectValue(value: unknown): value is object {
     return typeof value === "object" && value !== null;
 }
 
-/** What the state has at some place. A tree node has the schema of its tree. */
-class Shape {
-    /** Items of a list and values of a record all are at `undefined`. */
-    private readonly children = new Map<
-        string | undefined,
-        Shape | undefined
-    >();
-
-    constructor(
-        readonly schema: SchemaType,
-        readonly isTreeNode = false,
-    ) {}
-
-    getChild(key: string): Shape | undefined {
-        const { schema, children } = this;
-        const isField =
-            this.isTreeNode ||
-            ((isLoroMapSchema(schema) || isRootSchemaType(schema)) &&
-                Object.hasOwn(schema.definition, key));
-        const slot = isField ? key : undefined;
-        if (!children.has(slot)) children.set(slot, this.createChild(key));
-        return children.get(slot);
-    }
-
-    private createChild(key: string): Shape | undefined {
-        const { schema } = this;
-        if (this.isTreeNode) {
-            if (key === "children") return getShape(schema);
-            return key === "data" ? toShape(getChildSchema(schema)) : undefined;
-        }
-        return isLoroTreeSchema(schema)
-            ? new Shape(schema, true)
-            : toShape(getChildSchema(schema, key));
-    }
-}
-
-const shapes = new WeakMap<SchemaType, Shape>();
-
-function getShape(schema: SchemaType): Shape {
-    let shape = shapes.get(schema);
-    if (!shape) shapes.set(schema, (shape = new Shape(schema)));
-    return shape;
-}
-
-/** Undefined if there are no maps in it, and so no fields with defaults. */
-function toShape(schema: SchemaType | undefined): Shape | undefined {
-    return schema && containsMaps(schema) ? getShape(schema) : undefined;
-}
-
-function containsMaps(schema: SchemaType): boolean {
-    if (isLoroMapSchema(schema) || isLoroTreeSchema(schema)) return true;
-    const items = getChildSchema(schema);
-    return !!items && containsMaps(items);
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+    return (
+        typeof (value as PromiseLike<unknown> | undefined)?.then === "function"
+    );
 }

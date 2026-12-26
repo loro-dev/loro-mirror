@@ -30,19 +30,25 @@ import {
  * String schema builder with transform method.
  * Transform decode/encode never receive null/undefined - they pass through as-is.
  */
-type StringSchemaBuilder<T extends string, O extends SchemaOptions> =
-    StringSchemaType<T> & { options: O } & {
-        transform: <D>(
-            def: TransformDefinition<T, D>,
-        ) => StringSchemaType<T> & {
-            options: O;
-            transform: TransformDefinition<T, D>;
-        };
+type StringSchemaBuilder<
+    T extends string,
+    O extends SchemaOptions,
+> = StringSchemaType<T> & { options: O } & {
+    transform: <D>(def: TransformDefinition<T, D>) => StringSchemaType<T> & {
+        options: O;
+        transform: TransformDefinition<T, D>;
     };
+};
 
 type StringSchemaFactory = {
-    <T extends string = string, O extends SchemaOptions = {}>(): StringSchemaBuilder<T, O>;
-    <T extends string = string, O extends SchemaOptions & { required: false } = { required: false }>(
+    <
+        T extends string = string,
+        O extends SchemaOptions = {},
+    >(): StringSchemaBuilder<T, O>;
+    <
+        T extends string = string,
+        O extends SchemaOptions & { required: false } = { required: false },
+    >(
         options: O,
     ): StringSchemaBuilder<T, O>;
     <T extends string = string, O extends SchemaOptions = {}>(
@@ -57,9 +63,7 @@ type StringSchemaFactory = {
 type NumberSchemaBuilder<O extends SchemaOptions> = NumberSchemaType & {
     options: O;
 } & {
-    transform: <D>(
-        def: TransformDefinition<number, D>,
-    ) => NumberSchemaType & {
+    transform: <D>(def: TransformDefinition<number, D>) => NumberSchemaType & {
         options: O;
         transform: TransformDefinition<number, D>;
     };
@@ -106,7 +110,7 @@ export function schema<
 /**
  * Define a string field
  */
-schema.String = (function <
+schema.String = function <
     T extends string = string,
     O extends SchemaOptions = {},
 >(options?: O): StringSchemaBuilder<T, O> {
@@ -125,7 +129,7 @@ schema.String = (function <
             transform: def,
         }),
     } as StringSchemaBuilder<T, O>;
-}) as StringSchemaFactory;
+} as StringSchemaFactory;
 
 /**
  * Define an any field (runtime-inferred by Mirror)
