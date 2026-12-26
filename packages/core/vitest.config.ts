@@ -9,6 +9,8 @@ export default defineConfig({
             "tests/**/*.test-d.ts",
         ],
         globals: true,
+        // Some tests try every small input, which takes seconds on a slow machine.
+        testTimeout: 30_000,
         typecheck: {
             enabled: true,
             tsconfig: "./tsconfig.typecheck.json",

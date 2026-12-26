@@ -365,3 +365,16 @@ it("does not share plain values with the caller", () => {
         m: { obj: { x: { y: 1 } }, list: [{ x: { y: 1 } }] },
     });
 });
+
+it("keeps a key named $cid in a plain value of the doc", () => {
+    const doc = new LoroDoc();
+    doc.getMap("m").set("v", { $cid: "external", name: "a" });
+    doc.commit();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({ m: schema.LoroMap({ v: schema.Any() }) }),
+    });
+    mirror.setState(structuredClone(mirror.getState()));
+    expect(mirror.getState().m.v).toEqual({ $cid: "external", name: "a" });
+    mirror.checkStateConsistency();
+});

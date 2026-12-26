@@ -319,7 +319,8 @@ function toPlain(value: unknown, isFromState = false): unknown {
     });
     if (!isChanged) return value;
     if (isList) return entries.map(([, child]) => child);
-    return copyWithoutCid(Object.fromEntries(entries));
+    // The id of a container is not enumerable. A `$cid` that is belongs to the value.
+    return Object.fromEntries(entries);
 }
 
 function isBindable(item: unknown): boolean {

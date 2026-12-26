@@ -1052,6 +1052,37 @@ describe("restoring a mergeable container runs no code of the application while 
         expect(mirror.getState()).toEqual(expected);
     });
 
+    it.each([{ theme: "light" }, ["light"]])(
+        "does not write a default that is an object over what a peer sets: %j",
+        (defaultValue) => {
+            const pref = schema
+                .String({ defaultValue: defaultValue as never })
+                .transform({
+                    decode: (value) => JSON.parse(value) as object,
+                    encode: (value: unknown) => JSON.stringify(value),
+                });
+            const slot = schema.LoroMap(
+                { pref, y: schema.Number() },
+                { required: false },
+            );
+            const def = schema({ m: schema.LoroMap({ slot }, mergeable) });
+            const doc = new LoroDoc();
+            const mirror = new Mirror({ doc, schema: def });
+            mirror.setState({ m: { slot: { y: 8 } } } as never);
+            const saved = mirror.getState().m.slot;
+            const peer = fork(doc);
+            mirror.setState((s) => {
+                delete s.m.slot;
+            });
+            (peer.getMap("m").get("slot") as LoroMap).set("pref", '"dark"');
+            const before = doc.opCount();
+            mirror.setState({ m: { slot: saved } });
+            expect(doc.opCount()).toBe(before + 1);
+            syncDocs(doc, peer);
+            expect(mirror.getState().m.slot).toEqual({ pref: "dark", y: 8 });
+        },
+    );
+
     it("derives the same ids as Loro", () => {
         const parts = [
             "a",

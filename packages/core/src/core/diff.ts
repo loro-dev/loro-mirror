@@ -120,8 +120,13 @@ class Differ {
         // and replacing one with the same would undo what a peer sets.
         const isSame: IsSame = (at, a, b) => {
             if (!hasTransform(at.schema)) return deepEqual(a, b);
-            if (!isReference(a) || !sources.has(a)) return a === b;
-            return deepEqual(sources.get(a), applyEncode(at.schema, b));
+            if (a === b) return true;
+            if (!isReference(a)) return false;
+            // Without a source, it is a default, of which every read gives a copy.
+            const source = sources.has(a)
+                ? sources.get(a)
+                : applyEncode(at.schema, a);
+            return deepEqual(source, applyEncode(at.schema, b));
         };
         const old = readContainer(container, slot, {
             addDefaults: true,
