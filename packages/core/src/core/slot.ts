@@ -22,13 +22,10 @@ import {
 /** What to write for a value: the value itself, or a new container. */
 export type Stored =
     | { type?: undefined; value: unknown }
-    | (Content & {
-          /**
-           * For a mergeable container, what it was made from. It has its old content if it
-           * is created again, which then has to be compared with this.
-           */
-          mergeable?: { value: unknown; slot: Slot };
-      });
+    | (Content & { isMergeable: boolean });
+
+/** Compares two values at a slot that has a transform, or none below it. */
+export type IsSame = (slot: Slot, a: unknown, b: unknown) => boolean;
 
 /**
  * All that a new container contains. Values are encoded already, so writing it runs no code
@@ -63,7 +60,7 @@ export class Slot {
         readonly schema: SchemaType | undefined,
         private readonly infer: InferContainerOptions = {},
         /** Whether a container here is created as a mergeable one, if in a map. */
-        private readonly isMergeable = false,
+        readonly isMergeable = false,
         /**
          * What a map here, or one that it is in, has as `defaultValue`. It counts for
          * each field, so a field shows the same whether the map is in the doc or not.
@@ -134,9 +131,14 @@ export class Slot {
      * Whether two values of the state are the same here. Only a transform knows how to
      * compare its values: a URL, for example, has no fields that could differ.
      */
-    isEqual(a: unknown, b: unknown): boolean {
+    isEqual(
+        a: unknown,
+        b: unknown,
+        isSame: IsSame = (slot, x, y) =>
+            valuesEqual(slot.schema, x, y, "deep-equality"),
+    ): boolean {
         if (hasTransform(this.schema) || !this.hasTransforms) {
-            return valuesEqual(this.schema, a, b, "deep-equality");
+            return isSame(this, a, b);
         }
         if (a === b) return true;
         const areLists = Array.isArray(a) && Array.isArray(b);
@@ -147,7 +149,11 @@ export class Slot {
             keys.every(
                 (key) =>
                     Object.hasOwn(b, key) &&
-                    this.member(key).isEqual(getOwn(a, key), getOwn(b, key)),
+                    this.member(key).isEqual(
+                        getOwn(a, key),
+                        getOwn(b, key),
+                        isSame,
+                    ),
             )
         );
     }
@@ -156,9 +162,8 @@ export class Slot {
     store(value: unknown): Stored {
         const type = this.getContainerType(value);
         if (type) {
-            const content = this.getContent(type, value);
-            if (!this.isMergeable) return content;
-            return { ...content, mergeable: { value, slot: this } };
+            const { isMergeable } = this;
+            return { ...this.getContent(type, value), isMergeable };
         }
         const encoded = applyEncode(this.schema, value);
         if (hasTransform(this.schema)) {
@@ -273,10 +278,9 @@ export class Slot {
         }
     }
 
-    /** What tells an item of a list, or a node of a tree, from others. */
+    /** What tells an item of a list here from others. */
     get idSelector(): ((item: unknown) => unknown) | undefined {
         const { schema } = this;
-        if (schema?.type === "loro-tree") return (node) => getOwn(node, "id");
         return schema?.type === "loro-list" ||
             schema?.type === "loro-movable-list"
             ? schema.idSelector

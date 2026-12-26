@@ -495,3 +495,57 @@ describe("a map with defaults of its own", () => {
         expect(doc.toJSON()).toEqual({ m: { n: 0 } });
     });
 });
+
+describe("a default of a record", () => {
+    const setupRecord = () => {
+        const doc = new LoroDoc();
+        const r = schema.LoroMapRecord(
+            schema.LoroMap({ x: schema.Number(), y: schema.Number() }),
+            {
+                defaultValue: {
+                    a: { x: 10, y: 20 },
+                    b: { x: 1, y: 2 },
+                } as never,
+            },
+        );
+        const def = schema({ m: schema.LoroMap({ r }) });
+        const mirror = new Mirror({ doc, schema: def });
+        const check = (expected: object) => {
+            expect(doc.toJSON()).toEqual({ m: { r: expected } });
+            expect(mirror.getState()).toEqual({ m: { r: expected } });
+            const reopened = new Mirror({ doc, schema: def });
+            expect(reopened.getState()).toEqual(mirror.getState());
+            mirror.checkStateConsistency();
+        };
+        return { mirror, check };
+    };
+
+    it("is stored as a whole when an entry is edited", () => {
+        const { mirror, check } = setupRecord();
+        mirror.setState((s) => {
+            s.m.r.a.x = 99;
+        });
+        check({ a: { x: 99, y: 20 }, b: { x: 1, y: 2 } });
+    });
+
+    it("loses the entries that are deleted", () => {
+        const { mirror, check } = setupRecord();
+        mirror.setState((s) => {
+            delete s.m.r.a;
+        });
+        check({ b: { x: 1, y: 2 } });
+        mirror.setState((s) => {
+            delete s.m.r.b;
+        });
+        check({});
+    });
+
+    it("can be emptied at once", () => {
+        const { mirror, check } = setupRecord();
+        mirror.setState((s) => {
+            delete s.m.r.a;
+            delete s.m.r.b;
+        });
+        check({});
+    });
+});

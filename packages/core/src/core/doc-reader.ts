@@ -22,6 +22,8 @@ type StateNode = { id: string; data: MapValue; children: StateNode[] };
 type ReadOptions = {
     /** Whether to show defaults for the fields that the doc lacks. */
     addDefaults: boolean;
+    /** Used instead of `slot.decode`. */
+    decode?: (slot: Slot, value: unknown) => unknown;
 };
 
 /**
@@ -117,9 +119,9 @@ export function readValue(
     slot: Slot,
     options?: ReadOptions,
 ): unknown {
-    return isContainer(value)
-        ? readContainer(value, slot, options)
-        : slot.decode(restorePrototypes(value));
+    if (isContainer(value)) return readContainer(value, slot, options);
+    const plain = restorePrototypes(value);
+    return options?.decode ? options.decode(slot, plain) : slot.decode(plain);
 }
 
 /** The ids of the containers that the state shows, starting from its roots. */

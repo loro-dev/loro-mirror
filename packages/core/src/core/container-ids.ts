@@ -11,9 +11,15 @@ import {
     type TreeID,
 } from "loro-crdt";
 import { CID_KEY } from "../constants.js";
+import type { Change } from "./changes.js";
 import { findChangedRange, getItemSet } from "./list-plan.js";
 import { getRootType, type Slot } from "./slot.js";
-import { childrenOf, matchTreeNodes, type TreeNodeInput } from "./tree-plan.js";
+import {
+    childrenOf,
+    indexNodes,
+    matchTreeNodes,
+    type TreeNodeInput,
+} from "./tree-plan.js";
 import {
     containerIdToContainerType,
     defineCidProperty,
@@ -34,6 +40,9 @@ import {
  * new, frozen, used twice, or come from elsewhere in the state and carry the id
  * of another container. So this looks up ids by position, not by history.
  *
+ * `changes` are those that were written. What the previous state shows where a container was
+ * created was a default, or in another container, so nothing in it has the right id.
+ *
  * Neither the objects of the caller nor those of an earlier state are modified
  * or shared: every map without the right id is copied, and so is every list and
  * tree node that is not in `previous`.
@@ -43,10 +52,20 @@ export function bindContainerIds<T>(
     previous: T,
     next: T,
     root: Slot,
+    changes: readonly Change[] = [],
 ): T {
     if (next === previous || !isObject(next)) return next;
     const old = isObject(previous) ? previous : {};
-    return bindFields(next, old, root, (key) => {
+    const created = new Map<ContainerID, Set<string>>();
+    for (const change of changes) {
+        const isCreated =
+            change.kind === "restore" ||
+            (change.kind === "set" && change.stored.type);
+        if (!isCreated) continue;
+        const keys = created.get(change.container) ?? new Set();
+        created.set(change.container, keys.add(change.key));
+    }
+    return bindFields(next, old, root, undefined, (key) => {
         const type = getRootType(doc, key, getOwn(next, key), root.child(key));
         return type && getRootContainerByType(doc, key, type);
     }) as T;
@@ -84,6 +103,7 @@ export function bindContainerIds<T>(
         value: Record<string, unknown>,
         old: Record<string, unknown> | undefined,
         slot: Slot,
+        createdKeys: ReadonlySet<string> | undefined,
         getChild: (key: string) => unknown,
     ): Record<string, unknown> {
         let result: Record<string, unknown> | undefined;
@@ -94,7 +114,10 @@ export function bindContainerIds<T>(
                 continue;
             }
             if (!child || typeof child !== "object") continue;
-            if (old && child === getOwn(old, key)) continue;
+            const oldChild = createdKeys?.has(key)
+                ? undefined
+                : getOwn(old, key);
+            if (child === oldChild) continue;
             const childSlot = slot.child(key);
             if (childSlot.isIgnored) continue;
             let bound: unknown;
@@ -108,13 +131,14 @@ export function bindContainerIds<T>(
                 if (container === undefined) {
                     // Nothing was stored, so this is what a new reader sees.
                     const shown = slot.getDefault(key);
-                    if (!isObject(shown)) continue;
-                    bound = childSlot.hasIgnored
-                        ? withIgnored(shown, child, childSlot)
-                        : shown;
-                } else if (!isContainer(container)) continue;
-                else
-                    bound = bind(container, child, getOwn(old, key), childSlot);
+                    if (!isObject(shown)) bound = withoutCids(child);
+                    else {
+                        bound = childSlot.hasIgnored
+                            ? withIgnored(shown, child, childSlot)
+                            : shown;
+                    }
+                } else if (!isContainer(container)) bound = withoutCids(child);
+                else bound = bind(container, child, oldChild, childSlot);
             }
             if (bound === child) continue;
             (result ??= copyWithoutCid(value))[key] = bound;
@@ -133,7 +157,7 @@ export function bindContainerIds<T>(
         if (value === known) return value;
         // Most maps hold no containers, so do not get the map up front.
         let map: LoroMap | undefined;
-        const bound = bindFields(value, known, slot, (key) => {
+        const bound = bindFields(value, known, slot, created.get(id), (key) => {
             map ??= doc.getContainerById(id) as LoroMap | undefined;
             return map?.get(key);
         });
@@ -179,7 +203,10 @@ export function bindContainerIds<T>(
                 continue;
             }
             const id = idAt(i);
-            if (typeof id !== "string" || !isContainerId(id)) continue;
+            if (typeof id !== "string" || !isContainerId(id)) {
+                result[i] = withoutCids(item);
+                continue;
+            }
             // An object of the old state with the right id is right as a whole.
             if (getCid(item) === id && known.has(item)) continue;
             let bound: unknown;
@@ -202,14 +229,7 @@ export function bindContainerIds<T>(
         slot: Slot,
     ): unknown {
         if (!Array.isArray(value)) return value;
-        const oldById = new Map<string, TreeNodeInput>();
-        const collect = (nodes: readonly TreeNodeInput[]) => {
-            for (const node of nodes) {
-                oldById.set(node.id as string, node);
-                collect(childrenOf(node));
-            }
-        };
-        if (Array.isArray(old)) collect(old as TreeNodeInput[]);
+        const oldById = indexNodes(old);
 
         // Same matching as the planner uses, so `isNew` is true for exactly
         // the nodes that were created.
@@ -276,6 +296,26 @@ function withIgnored(
         else if (childSlot.hasIgnored && isObject(before)) {
             result[key] = withIgnored(before, child, childSlot);
         }
+    }
+    return result;
+}
+
+/**
+ * What `value` is if the doc has it as a plain value. Its maps are in no container, so an id
+ * they brought from elsewhere would make later edits go there.
+ */
+function withoutCids(value: unknown): unknown {
+    if (Array.isArray(value)) {
+        const items = value.map(withoutCids);
+        return items.some((item, i) => item !== value[i]) ? items : value;
+    }
+    if (!isObject(value)) return value;
+    let result = getCid(value) ? copyWithoutCid(value) : value;
+    for (const key of Object.keys(value)) {
+        const child = withoutCids(value[key]);
+        if (child === value[key]) continue;
+        if (result === value) result = copyWithoutCid(value);
+        result[key] = child;
     }
     return result;
 }

@@ -227,3 +227,16 @@ export function matchTreeNodes<Old, Result>(
 export function childrenOf(node: TreeNodeInput): readonly TreeNodeInput[] {
     return Array.isArray(node.children) ? node.children : [];
 }
+
+/** All nodes of a tree by their id. */
+export function indexNodes(tree: unknown): Map<unknown, TreeNodeInput> {
+    const byId = new Map<unknown, TreeNodeInput>();
+    const collect = (nodes: readonly TreeNodeInput[]) => {
+        for (const node of nodes) {
+            byId.set(node.id, node);
+            collect(childrenOf(node));
+        }
+    };
+    if (Array.isArray(tree)) collect(tree as TreeNodeInput[]);
+    return byId;
+}

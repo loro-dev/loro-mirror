@@ -11,6 +11,7 @@ import type { Uncover } from "./diff.js";
 import { pairItems } from "./list-plan.js";
 import type { Slot } from "./slot.js";
 import { StateEditor } from "./state-editor.js";
+import { childrenOf, indexNodes, type TreeNodeInput } from "./tree-plan.js";
 import {
     defineCidProperty,
     getCid,
@@ -121,12 +122,14 @@ export class EphemeralPatches {
         const keysByMap = new Map<ContainerID, Set<string>>();
         const newContainers = new Set<ContainerID>();
         for (const change of changes) {
-            if (change.kind !== "set" && change.kind !== "delete") continue;
+            const isOfMap = "key" in change;
+            if (!isOfMap) continue;
             const { container, key } = change;
             const keys = keysByMap.get(container) ?? new Set();
             keysByMap.set(container, keys.add(key));
             // A mergeable container has the same id when it is created again.
-            if (change.kind === "delete" || !change.stored.type) continue;
+            if (change.kind === "delete") continue;
+            if (change.kind === "set" && !change.stored.type) continue;
             const map = this.doc.getContainerById(container) as LoroMap;
             const child = map.get(key);
             if (isContainer(child)) newContainers.add(child.id);
@@ -216,8 +219,23 @@ export class EphemeralPatches {
         }
         if (foreign.size === 0) return undefined;
 
+        // A node keeps its id wherever it is in the tree.
+        const uncoverNodes = (
+            nodes: readonly TreeNodeInput[],
+            slot: Slot,
+            oldById: ReadonlyMap<unknown, TreeNodeInput>,
+        ): TreeNodeInput[] =>
+            nodes.map((node) => ({
+                ...node,
+                data: uncover(node.data, slot, oldById.get(node.id)?.data),
+                children: uncoverNodes(childrenOf(node), slot, oldById),
+            }));
+
         const uncover: Uncover = (value, slot, old) => {
             if (slot.isIgnored || hasTransform(slot.schema)) return value;
+            if (Array.isArray(value) && slot.schema?.type === "loro-tree") {
+                return uncoverNodes(value, slot.child(), indexNodes(old));
+            }
             if (Array.isArray(value)) {
                 const before: unknown[] = Array.isArray(old) ? old : [];
                 const pairs = pairItems(before, value, slot.idSelector);

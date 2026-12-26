@@ -109,11 +109,12 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   hold at that step, with all steps before it done.
 - Continue in an existing container only if both the old and the new value fit its type
   (`canHold`); otherwise replace it.
-- A mergeable container that is created again has its old content. So compare with what is
-  in it (`diffContents`), never assume that it is empty and never rebuild it: its items and
-  tree nodes keep their ids, or else what peers edit in them is lost and what two peers
-  restore is there twice. This is the only `encode` that runs while writing, for a value that
-  was encoded successfully just before.
+- A mergeable container that is created again has its old content. `Differ` finds it by its
+  id (`getMergeableId`) before anything is written, and plans a `restore` with the changes
+  that it needs. Never assume that it is empty and never rebuild it: its items and tree
+  nodes keep their ids, or else what peers edit in them is lost and what two peers restore
+  is there twice. The state did not show this content, so code of the application may fail
+  for it, which must not prevent the write (`diffUnseen`).
 
 - Never write an ephemeral value of another peer to the doc. The state that `setState`
   works on shows them, so `Differ` passes everything that is stored in a new
@@ -145,6 +146,9 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   the caller passed.
 - A root is found by name and type (`getRootType`), not in `doc.getShallowValue()`, which
   may show one of another type.
+- A container that a write created or restored gets all ids below it from the doc
+  (`changes` of `bindContainerIds`), also if the state showed the same objects there as a
+  default. Where the doc has a plain value, nothing in the state has a `$cid`.
 - Unchanged parts must stay the same objects. Rereading ensures it with `reuseUnchanged`.
 - Do not set `$cid` or tree node ids while writing. `bindContainerIds` sets them once,
   from the doc, after everything is written. `$cid` is not enumerable and locked; a map
@@ -157,7 +161,8 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   `matchTreeNodes`.
 - The state shows schema defaults for required fields the doc lacks (`Slot.getDefault`).
   A field must show the same default before and after its map exists, so the `defaultValue`
-  of a map counts for its fields, also for those of the maps in it.
+  of a map counts for its fields, also for those of the maps in it. Undeclared keys cannot
+  do that, so they are stored as a whole once the map is (`getEditedFields`).
   Every way a map enters the state must add them with `addDefaults`: reading, events and
   `bindContainerIds`. Never write them to the doc unless the user assigns an object to a
   map that is empty there, or assigns the field in a draft. A map that is created because

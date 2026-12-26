@@ -1,4 +1,4 @@
-import type { ContainerID } from "loro-crdt";
+import type { ContainerID, ContainerType } from "loro-crdt";
 import type { MapContent, Stored } from "./slot.js";
 import type { TreeCreateStep, TreeStep } from "./tree-plan.js";
 
@@ -6,7 +6,13 @@ import type { TreeCreateStep, TreeStep } from "./tree-plan.js";
  * A change of one container of the doc, as `diffState` finds and `writeChanges`
  * applies them. The order matters: a change may rely on those in front of it.
  */
-export type Change = MapSet | MapDelete | ListChange | TextChange | TreeChange;
+export type Change =
+    | MapSet
+    | MapDelete
+    | MapRestore
+    | ListChange
+    | TextChange
+    | TreeChange;
 
 export type MapSet = {
     kind: "set";
@@ -19,6 +25,18 @@ export type MapDelete = {
     kind: "delete";
     container: ContainerID;
     key: string;
+};
+
+/**
+ * Put a mergeable container back that the doc has had at `key` before. It still has its
+ * content, and `changes` turn that into what it should be.
+ */
+export type MapRestore = {
+    kind: "restore";
+    container: ContainerID;
+    key: string;
+    type: ContainerType;
+    changes: Change[];
 };
 
 /** The steps of a `ListPlan`, along with what to store. */

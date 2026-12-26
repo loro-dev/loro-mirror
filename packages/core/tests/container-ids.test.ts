@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LoroDoc } from "loro-crdt";
+import { LoroDoc, LoroList, LoroMap } from "loro-crdt";
 import { Mirror, schema, toNormalizedJson } from "../src/index.js";
 
 type Item = { id: string; tags: { name: string }[]; $cid?: string };
@@ -206,4 +206,84 @@ it("the state does not share objects with the caller", () => {
     (given.list[0] as Uint8Array)[0] = 9;
     expect(mirror.getState()).toEqual(expected);
     expect(doc.toJSON()).toEqual(expected);
+});
+
+describe("values that get a container, or none, for the first time", () => {
+    it("does not take the id of another container to a plain value", () => {
+        const doc = new LoroDoc();
+        doc.getList("src").pushContainer(new LoroMap()).set("x", 1);
+        const m = doc.getMap("m");
+        m.setContainer("rows", new LoroList()).push({ x: 1 });
+        m.set("one", { x: 1 });
+        doc.commit();
+        const row = schema.LoroMap({ x: schema.Number() });
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                src: schema.LoroList(row),
+                m: schema.LoroMap({ rows: schema.LoroList(row), one: row }),
+            }),
+        });
+        const [first] = mirror.getState().src;
+        mirror.setState({ m: { rows: [first], one: first } });
+        mirror.setState((s) => {
+            s.m.rows[0].x = 2;
+            s.m.one.x = 3;
+        });
+        expect(doc.toJSON()).toEqual({
+            src: [{ x: 1 }],
+            m: { rows: [{ x: 2 }], one: { x: 3 } },
+        });
+        mirror.checkStateConsistency();
+    });
+
+    it("sets the ids in a default that gets stored", () => {
+        const doc = new LoroDoc();
+        const data = schema.LoroMap({ x: schema.Number() });
+        const def = schema({
+            src: schema.LoroTree(data),
+            m: schema.LoroMap(
+                {
+                    n: schema.Number(),
+                    a: data,
+                    l: schema.LoroList(data),
+                    t: schema.LoroTree(data),
+                },
+                {
+                    defaultValue: {
+                        a: { x: 5 },
+                        l: [{ x: 6 }],
+                        t: [{ id: "0@1", data: { x: 1 }, children: [] }],
+                    } as never,
+                },
+            ),
+        });
+        doc.setPeerId(1);
+        doc.getTree("src").createNode().data.set("x", 77);
+        doc.commit();
+        const check = (mirror: { getState(): object }) => {
+            const fresh = new Mirror({ doc, schema: def }).getState();
+            expect(mirror.getState()).toEqual(fresh);
+        };
+        const mirror = new Mirror({ doc, schema: def });
+        expect(mirror.getState().src[0].id).toBe("0@1");
+        mirror.setState({ m: { ...mirror.getState().m, n: 1 } } as never);
+        mirror.checkStateConsistency();
+        check(mirror);
+        mirror.setState((s) => {
+            s.m.t[0].data.x = 9;
+            s.m.l.push({ x: 7 } as never);
+        });
+        mirror.setState((s) => {
+            s.m.l[0].x = 8;
+        });
+        mirror.checkStateConsistency();
+        check(mirror);
+        expect(doc.toJSON().src[0].meta).toEqual({ x: 77 });
+        expect(doc.toJSON().m).toMatchObject({
+            a: { x: 5 },
+            l: [{ x: 8 }, { x: 7 }],
+            t: [{ meta: { x: 9 } }],
+        });
+    });
 });

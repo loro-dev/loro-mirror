@@ -314,6 +314,33 @@ export function containerIdToContainerType(
     return parts[parts.length - 1] as ContainerType;
 }
 
+/**
+ * The id of the mergeable container of this type at `key` of the map `parent`, whether it
+ * exists or not. All peers derive it from its place like this, and Loro stores it in docs.
+ */
+export function getMergeableId(
+    parent: ContainerID,
+    key: string,
+    type: ContainerType,
+): ContainerID {
+    const escape = (name: string) =>
+        name
+            .replaceAll("\\", "\\\\")
+            .replaceAll(">", "\\>")
+            .replaceAll("/", "\\s")
+            .replaceAll("\0", "\\0");
+    const root = "cid:root-";
+    const name = parent.slice(root.length, parent.lastIndexOf(":"));
+    let path: string;
+    if (parent.startsWith(`${root}🤝:`)) path = name;
+    else if (parent.startsWith(root)) path = `🤝:$${escape(name)}`;
+    else {
+        const [counter, peer] = parent.split(":")[1].split("@");
+        path = `🤝:@${BigInt(peer).toString(36)}:${Number(counter).toString(36)}`;
+    }
+    return `${root}${path}>${escape(key)}:${type}`;
+}
+
 export function getRootContainerByType(
     doc: LoroDoc,
     key: string,

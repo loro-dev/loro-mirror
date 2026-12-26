@@ -14,15 +14,23 @@ import { treeNodeDataId } from "./container-ids.js";
 import { readContainer } from "./doc-reader.js";
 import type { DraftUsage } from "./draft.js";
 import { planList } from "./list-plan.js";
-import { canHold, getRootType, type MapContent, type Slot } from "./slot.js";
+import {
+    canHold,
+    getRootType,
+    type IsSame,
+    type MapContent,
+    type Slot,
+} from "./slot.js";
 import {
     planTree,
     type TreeCreateStep,
     type TreeNodeInput,
 } from "./tree-plan.js";
 import {
+    applyEncode,
     deepEqual,
     getCid,
+    getMergeableId,
     getOwn,
     getRootContainerByType,
     hasTransform,
@@ -55,18 +63,6 @@ export function diffState(
     return differ.changes;
 }
 
-/** Find the changes that make a mergeable container contain `value` and nothing else. */
-export function diffContents(
-    doc: LoroDoc,
-    container: Container,
-    value: unknown,
-    slot: Slot,
-): Change[] {
-    const differ = new Differ(doc);
-    differ.diffContents(container, value, slot);
-    return differ.changes;
-}
-
 class Differ {
     readonly changes: Change[] = [];
 
@@ -74,6 +70,7 @@ class Differ {
         private readonly doc: LoroDoc,
         private readonly usage?: DraftUsage,
         private readonly uncover: Uncover = (value) => value,
+        private readonly isSame?: IsSame,
     ) {}
 
     /** Roots cannot be deleted, so one that `next` lacks is left alone. */
@@ -95,14 +92,57 @@ class Differ {
             }
             const container = getRootContainerByType(this.doc, key, type);
             if (!this.diffInside(container, getOwn(old, key), value, slot)) {
-                this.diffContents(container, value, slot);
+                this.changes.push(...this.diffUnseen(container, value, slot));
             }
         }
     }
 
-    diffContents(container: Container, value: unknown, slot: Slot) {
-        const current = readContainer(container, slot, { addDefaults: false });
-        this.diffInside(container, current, value, slot);
+    /**
+     * Find the changes for a container whose content the state does not show, so that nobody
+     * could check it. Code of the application that fails for what is in it must not
+     * prevent the write: what cannot be decoded just differs from everything.
+     */
+    private diffUnseen(container: Container, value: unknown, slot: Slot) {
+        const sources = new WeakMap<object, unknown>();
+        const decode = (at: Slot, source: unknown): unknown => {
+            let decoded: unknown;
+            try {
+                decoded = at.decode(source);
+            } catch {
+                decoded = {};
+            }
+            if (hasTransform(at.schema) && isReference(decoded)) {
+                sources.set(decoded, source);
+            }
+            return decoded;
+        };
+        // Compare what is stored. By default, two dates that were decoded separately differ,
+        // and replacing one with the same would undo what a peer sets.
+        const isSame: IsSame = (at, a, b) => {
+            if (!hasTransform(at.schema)) return deepEqual(a, b);
+            if (!isReference(a) || !sources.has(a)) return a === b;
+            return deepEqual(sources.get(a), applyEncode(at.schema, b));
+        };
+        const old = readContainer(container, slot, {
+            addDefaults: true,
+            decode,
+        });
+        const differ = new Differ(this.doc, undefined, undefined, isSame);
+        differ.diffInside(container, old, value, slot);
+        return differ.changes;
+    }
+
+    /** The mergeable container that `value` gets into at `key`, if there was one before. */
+    private findMergeable(
+        id: ContainerID,
+        key: string,
+        value: unknown,
+        slot: Slot,
+    ): Container | undefined {
+        const type = slot.isMergeable
+            ? slot.getContainerType(value)
+            : undefined;
+        return type && this.doc.getContainerById(getMergeableId(id, key, type));
     }
 
     /**
@@ -116,7 +156,7 @@ class Differ {
         getContainer: () => unknown,
     ): boolean {
         if (old === next) return true;
-        const isEqual = slot.isEqual(old, next);
+        const isEqual = slot.isEqual(old, next, this.isSame);
         // Equal maps may still differ in what the doc has of them.
         if (isEqual && !slot.hasMaps) return true;
         const isInside =
@@ -190,7 +230,21 @@ class Differ {
         let map: LoroMap | undefined;
         const set = (key: string, value: unknown) => {
             const child = slot.child(key);
-            const stored = child.store(this.uncover(value, child));
+            const uncovered = this.uncover(value, child);
+            const before = this.findMergeable(id, key, uncovered, child);
+            if (before) {
+                const changes = this.diffUnseen(before, uncovered, child);
+                const type = before.kind();
+                this.changes.push({
+                    kind: "restore",
+                    container: id,
+                    key,
+                    type,
+                    changes,
+                });
+                return;
+            }
+            const stored = child.store(uncovered);
             this.changes.push({ kind: "set", container: id, key, stored });
         };
         for (const key of Object.keys(next)) {
@@ -243,26 +297,30 @@ class Differ {
     ): MapValue | undefined {
         const assignedKeys = this.usage?.assigned.get(old);
         const result: MapValue = {};
-        const unchanged: string[] = [];
+        // Once the map exists, only the doc tells which undeclared keys there are, and what
+        // is in them. So these are stored as a whole, and deleting one is an edit.
+        const isOnlyHere = (key: string) =>
+            !slot.isOutsideDoc(key) && slot.getDefault(key) === undefined;
+        const kept: MapValue = {};
+        let isEdited = Object.keys(old).some(
+            (key) => isOnlyHere(key) && getOwn(next, key) === undefined,
+        );
         for (const [key, value] of Object.entries(next as MapValue)) {
             if (value === undefined || slot.isOutsideDoc(key)) continue;
             const before = getOwn(old, key);
-            if (assignedKeys?.has(key)) result[key] = value;
-            else if (value === before) unchanged.push(key);
-            else if (this.isEditedDefault(before, value)) {
-                const child = slot.child(key);
-                const edited = this.getEditedFields(before, value, child);
-                if (edited) result[key] = edited;
-            } else result[key] = value;
+            let edited: unknown = value;
+            if (!assignedKeys?.has(key)) {
+                if (value === before) edited = undefined;
+                else if (this.isEditedDefault(before, value)) {
+                    const child = slot.child(key);
+                    edited = this.getEditedFields(before, value, child);
+                }
+            }
+            if (edited !== undefined) isEdited = true;
+            if (isOnlyHere(key)) kept[key] = value;
+            else if (edited !== undefined) result[key] = edited;
         }
-        if (Object.keys(result).length === 0) return undefined;
-        // The state keeps showing the others, except for keys that the schema does not
-        // declare: once the map exists, only the doc tells which of them there are.
-        for (const key of unchanged) {
-            if (slot.getDefault(key) === undefined)
-                result[key] = getOwn(old, key);
-        }
-        return result;
+        return isEdited ? { ...result, ...kept } : undefined;
     }
 
     /**
@@ -304,9 +362,9 @@ class Differ {
         const item = slot.child();
         const plan = planList(old, next, {
             canMove: list.kind() === "MovableList",
-            idSelector: slot.idSelector,
+            idSelector: this.getIdSelector(slot),
             isEqual: hasTransform(item.schema)
-                ? (a, b) => item.isEqual(a, b)
+                ? (a, b) => item.isEqual(a, b, this.isSame)
                 : undefined,
         });
         const store = (index: number, oldIndex?: number) => {
@@ -341,6 +399,17 @@ class Differ {
         }
     }
 
+    private getIdSelector({ idSelector }: Slot): Slot["idSelector"] {
+        if (!idSelector || !this.isSame) return idSelector;
+        return (item) => {
+            try {
+                return idSelector(item);
+            } catch {
+                return undefined;
+            }
+        };
+    }
+
     private diffTree(
         id: ContainerID,
         old: TreeNodeInput[],
@@ -372,5 +441,9 @@ class Differ {
 
 /** Others are never stored in a container, so there is no need to look for one. */
 function mayBeInContainer(value: unknown): boolean {
-    return typeof value === "string" || (!!value && typeof value === "object");
+    return typeof value === "string" || isReference(value);
+}
+
+function isReference(value: unknown): value is object {
+    return !!value && typeof value === "object";
 }

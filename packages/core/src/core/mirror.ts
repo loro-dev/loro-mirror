@@ -446,7 +446,7 @@ export class Mirror<S extends SchemaType> {
                     }
                 }
                 writeChanges(this.doc, docChanges);
-                return this.getWrittenState(next);
+                return this.getWrittenState(next, docChanges);
             }, toCommitOptions(options));
             this.writeEphemeral(
                 ephemeralChanges,
@@ -585,14 +585,17 @@ export class Mirror<S extends SchemaType> {
      * The doc-backed state after `next` was written, except for its ephemeral values.
      * Undefined if the commit says all there is to know.
      */
-    private getWrittenState(next: State<S>): State<S> | undefined {
+    private getWrittenState(
+        next: State<S>,
+        changes: readonly Change[],
+    ): State<S> | undefined {
         const { doc, state, root } = this;
         this.shownRoots = doc.getShallowValue();
-        if (!this.ephemeral) return bindContainerIds(doc, state, next, root);
+        const bind = () => bindContainerIds(doc, state, next, root, changes);
+        if (!this.ephemeral) return bind();
         if (!haveIgnoredValuesChanged(state, next, root)) return undefined;
         // `next` has ephemeral values, so only take the ignored ones from it.
-        const bound = bindContainerIds(doc, state, next, root);
-        return reuseUnchanged(this.replica.state, this.readRoots(bound));
+        return reuseUnchanged(this.replica.state, this.readRoots(bind()));
     }
 
     /** Read the state from the doc, reusing the unchanged parts of `previous`. */

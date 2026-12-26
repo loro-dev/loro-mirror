@@ -1328,4 +1328,36 @@ describe("ephemeral values in special places", () => {
             expect(doc.toJSON().groups[0].rows).toEqual(expected);
         });
     });
+
+    it("does not store foreign values if a node gets another parent in a new container", () => {
+        const doc = new LoroDoc();
+        const eph = new EphemeralStore();
+        const data = schema.LoroMap({ x: schema.Number() });
+        const group = schema.LoroMap({
+            id: schema.String(),
+            tree: schema.LoroTree(data),
+        });
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: eph,
+            schema: schema({ groups: schema.LoroList(group, (g) => g.id) }),
+        });
+        const node = (x: number) => ({ id: "", data: { x }, children: [] });
+        mirror.setState({
+            groups: [
+                { id: "a", tree: [] },
+                { id: "b", tree: [node(1), node(2)] },
+            ],
+        } as never);
+        const remote = new EphemeralStore();
+        remote.set(mirror.getState().groups[1].tree[1].data.$cid, { x: 88 });
+        eph.apply(remote.encodeAll());
+        const [a, b] = mirror.getState().groups;
+        const [p, q] = b.tree;
+        const moved = { ...p, children: [structuredClone(q)] };
+        mirror.setState({ groups: [{ id: "b", tree: [moved] }, a] } as never);
+        expect(doc.toJSON().groups[0].tree).toMatchObject([
+            { meta: { x: 1 }, children: [{ meta: { x: 2 } }] },
+        ]);
+    });
 });
