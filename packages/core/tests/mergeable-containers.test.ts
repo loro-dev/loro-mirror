@@ -6,7 +6,7 @@ import {
     LoroList,
     LoroMap,
     type LoroMovableList,
-    type LoroText,
+    LoroText,
     type LoroTree,
     UndoManager,
 } from "loro-crdt";
@@ -1082,6 +1082,105 @@ describe("restoring a mergeable container runs no code of the application while 
             expect(mirror.getState().m.slot).toEqual({ pref: "dark", y: 8 });
         },
     );
+
+    describe("handles a field that was a container before it got a transform", () => {
+        const json = schema.String().transform({
+            decode: (value) => JSON.parse(value) as object,
+            encode: (value: object) => JSON.stringify(value),
+        });
+        const olds = {
+            Map: () => {
+                const map = new LoroMap();
+                map.set("x", 1);
+                return map;
+            },
+            List: () => {
+                const list = new LoroList();
+                list.push(1);
+                return list;
+            },
+            Text: () => {
+                const text = new LoroText();
+                text.insert(0, "old");
+                return text;
+            },
+        };
+        // The values of `json` include those that the old containers show.
+        const values = [
+            {
+                field: date,
+                value: new Date(0),
+                stored: "1970-01-01T00:00:00.000Z",
+            },
+            { field: json, value: { x: 1 }, stored: '{"x":1}' },
+            { field: json, value: { x: 2 }, stored: '{"x":2}' },
+            { field: json, value: [1], stored: "[1]" },
+        ];
+        const cases = Object.entries(olds).flatMap(([kind, create]) =>
+            values.map((value) => ({ kind, create, ...value })),
+        );
+
+        it.each(
+            cases.flatMap((x) => [
+                { ...x, isDeleted: true },
+                // A mirror cannot be opened if it shows a text that is not JSON.
+                ...(x.kind === "Text" ? [] : [{ ...x, isDeleted: false }]),
+            ]),
+        )(
+            "$kind to $stored, if deleted: $isDeleted",
+            ({ create, field, value, stored, isDeleted }) => {
+                const doc = new LoroDoc();
+                const map = doc.getMap("m");
+                const old = map.ensureMergeableMap("slot");
+                old.setContainer("field", create());
+                const list = old.ensureMergeableList("list");
+                list.pushContainer(create());
+                old.ensureMergeableTree("tree")
+                    .createNode()
+                    .data.setContainer("field", create());
+                if (isDeleted) map.delete("slot");
+                doc.commit();
+                const slot = schema.LoroMap(
+                    {
+                        field: field as typeof json,
+                        list: schema.LoroList(field as typeof json),
+                        tree: schema.LoroTree(
+                            schema.LoroMap({ field: field as typeof json }),
+                        ),
+                    },
+                    { required: false },
+                );
+                const def = schema({ m: schema.LoroMap({ slot }, mergeable) });
+                const mirror = new Mirror({ doc, schema: def });
+                const node = { id: "", data: { field: value }, children: [] };
+                mirror.setState({
+                    m: { slot: { field: value, list: [value], tree: [node] } },
+                } as never);
+                expect(doc.toJSON().m.slot).toMatchObject({
+                    field: stored,
+                    list: [stored],
+                    tree: [{ meta: { field: stored } }],
+                });
+                const reopened = new Mirror({ doc, schema: def });
+                expect(reopened.getState()).toEqual(mirror.getState());
+            },
+        );
+    });
+
+    it("keeps ignored list items that are containers", () => {
+        const doc = new LoroDoc();
+        const list = doc.getMap("m").ensureMergeableList("slot");
+        list.pushContainer(new LoroMap()).set("x", 1);
+        doc.getMap("m").delete("slot");
+        doc.commit();
+        const slot = schema.LoroList(schema.Ignore(), undefined, {
+            required: false,
+        });
+        const def = schema({ m: schema.LoroMap({ slot }, mergeable) });
+        const mirror = new Mirror({ doc, schema: def });
+        mirror.setState({ m: { slot: [{}, { x: 1 }] } });
+        expect(doc.toJSON().m.slot).toEqual([{}, { x: 1 }]);
+    });
 
     it("derives the same ids as Loro", () => {
         const parts = [

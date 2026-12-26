@@ -107,7 +107,7 @@ class Differ {
         const decode = (at: Slot, source: unknown): unknown => {
             let decoded: unknown;
             try {
-                decoded = at.decode(source);
+                decoded = isContainer(source) ? {} : at.decode(source);
             } catch {
                 decoded = {};
             }
@@ -188,7 +188,7 @@ class Differ {
         next: unknown,
         slot: Slot,
     ): boolean {
-        if (!isContainer(container) || slot.isIgnored) return false;
+        if (!isContainer(container) || slot.isOpaque) return false;
         const type = container.kind();
         if (!canHold(type, old) || !canHold(type, next)) return false;
         const { id } = container;
