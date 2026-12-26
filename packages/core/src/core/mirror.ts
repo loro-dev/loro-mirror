@@ -291,6 +291,11 @@ export class Mirror<S extends SchemaType> {
      */
     private readonly replica: DocReplica<State<S>>;
     private readonly ephemeral?: EphemeralPatches;
+    /**
+     * The ids of the roots that `replica.state` has. A doc may have several with the same
+     * name but other types. It shows one of them, which may become another.
+     */
+    private shownRoots: Record<string, ContainerID> = {};
     /** `replica.state`, covered by the ephemeral values. */
     private state: State<S>;
     private readonly subscribers = new Set<SubscriberCallback<InferType<S>>>();
@@ -419,29 +424,27 @@ export class Mirror<S extends SchemaType> {
 
         this.replica.transact((tx) => {
             const { next, usage } = this.computeNextState(updater);
-            const { ephemeral } = this;
-            let docChanges: readonly Change[] = [];
+            const { ephemeral, state } = this;
+            const docChanges: Change[] = [];
             const ephemeralChanges: EphemeralChange[] = [];
             tx.write(() => {
-                const others: Change[] = [];
                 // Compare with the state that the caller saw, so that ephemeral
                 // values of others are not taken for changes.
-                for (const change of diffState(
-                    this.doc,
-                    this.state,
-                    next,
-                    this.root,
+                const uncover = ephemeral?.createUncover(
+                    state,
+                    this.replica.state,
+                );
+                const changes = diffState(this.doc, state, next, this.root, {
                     usage,
-                )) {
+                    uncover,
+                });
+                for (const change of changes) {
                     if (ephemeral?.accepts(change)) {
                         ephemeralChanges.push(change);
                     } else {
-                        others.push(change);
+                        docChanges.push(change);
                     }
                 }
-                const { state } = this.replica;
-                docChanges =
-                    ephemeral?.uncover(others, this.state, state) ?? others;
                 writeChanges(this.doc, docChanges);
                 return this.getWrittenState(next);
             }, toCommitOptions(options));
@@ -584,6 +587,7 @@ export class Mirror<S extends SchemaType> {
      */
     private getWrittenState(next: State<S>): State<S> | undefined {
         const { doc, state, root } = this;
+        this.shownRoots = doc.getShallowValue();
         if (!this.ephemeral) return bindContainerIds(doc, state, next, root);
         if (!haveIgnoredValuesChanged(state, next, root)) return undefined;
         // `next` has ephemeral values, so only take the ignored ones from it.
@@ -597,6 +601,7 @@ export class Mirror<S extends SchemaType> {
     }
 
     private readRoots(previous: State<S>): State<S> {
+        this.shownRoots = this.doc.getShallowValue();
         const next = readState(
             this.doc,
             this.root,
@@ -611,11 +616,21 @@ export class Mirror<S extends SchemaType> {
         previous: State<S>,
         event: LoroEventBatch,
     ): State<S> | undefined {
+        const shownRoots = this.doc.getShallowValue();
+        const isOther = (key: string) =>
+            !this.root.child(key).schema &&
+            Object.hasOwn(shownRoots, key) &&
+            this.shownRoots[key] !== shownRoots[key];
+        const isReplaced = Object.keys(previous).some(isOther);
+        this.shownRoots = shownRoots;
+        if (isReplaced) return this.readDoc(previous);
+
         const next = applyEventBatchToState(
             this.doc,
             previous,
             event,
             this.root,
+            shownRoots,
         );
         // A moved list item arrives as a deletion and an insertion, for which it is
         // read from the doc again.

@@ -1,4 +1,4 @@
-import { CID_KEY } from "../constants.js";
+import { getCid } from "./utils.js";
 
 type List = readonly unknown[];
 
@@ -11,8 +11,11 @@ export type ListPlan = {
     deletions: number[];
     /** `to` is the index after the item was taken out at `from`. */
     moves: { from: number; to: number }[];
-    /** Indexes in the new list of the items to insert, from first to last. */
-    insertions: number[];
+    /**
+     * Items to insert, from first to last. An `oldIndex` tells which old item this is
+     * one again, if that could not be moved and was deleted.
+     */
+    insertions: { newIndex: number; oldIndex?: number }[];
     /**
      * Items that stay, or have been moved, but whose value is another object or
      * primitive now.
@@ -64,11 +67,9 @@ export function planList(
             (i) => paired[i],
         ),
     );
-    if (!canMove) {
-        for (const i of paired) if (!settled.has(i)) pairs[i] = undefined;
-    }
-
-    const kept = new Set(pairs);
+    const isKept = (i: number) =>
+        pairs[i] !== undefined && (canMove || settled.has(i));
+    const kept = new Set(pairs.filter((_, i) => isKept(i)));
     const plan: ListPlan = {
         deletions: [],
         moves: canMove ? planMoves(pairs, settled, start) : [],
@@ -81,7 +82,9 @@ export function planList(
     for (const [i, pair] of pairs.entries()) {
         const newIndex = start + i;
         if (pair === undefined) {
-            plan.insertions.push(newIndex);
+            plan.insertions.push({ newIndex });
+        } else if (!isKept(i)) {
+            plan.insertions.push({ newIndex, oldIndex: start + pair });
         } else if (oldItems[start + pair] !== newItems[newIndex]) {
             plan.updates.push({ oldIndex: start + pair, newIndex });
         }
@@ -146,8 +149,8 @@ function pairItems(
     // Common for a list that was rebuilt from new objects: every item is where
     // it was. The general way gives the same result, but is slower.
     const isInPlace = (item: unknown, i: number) => {
-        const cid = cidOf(item);
-        if (cid !== undefined && cid !== cidOf(oldItems[i])) return false;
+        const cid = getCid(item);
+        if (cid !== undefined && cid !== getCid(oldItems[i])) return false;
         const key = keyOf(item);
         return key !== undefined && key === keyOf(oldItems[i]);
     };
@@ -162,7 +165,7 @@ function pairItems(
         unpairedOld.delete(oldIndex);
     };
 
-    for (const getKey of [cidOf, keyOf]) {
+    for (const getKey of [getCid, keyOf]) {
         const oldIndexesByKey = new Map<unknown, number[]>();
         for (const index of [...unpairedOld].reverse()) {
             const key = getKey(oldItems[index]);
@@ -227,12 +230,6 @@ function planMoves(
         }
     }
     return moves;
-}
-
-function cidOf(item: unknown): string | undefined {
-    if (!item || typeof item !== "object") return undefined;
-    const cid = (item as Record<string, unknown>)[CID_KEY];
-    return typeof cid === "string" ? cid : undefined;
 }
 
 /** The indexes of a longest increasing subsequence. */

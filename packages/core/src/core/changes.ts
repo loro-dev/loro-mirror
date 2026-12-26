@@ -1,6 +1,6 @@
 import type { ContainerID } from "loro-crdt";
-import type { Slot, Stored } from "./slot.js";
-import type { TreeStep } from "./tree-plan.js";
+import type { MapContent, Stored } from "./slot.js";
+import type { TreeCreateStep, TreeStep } from "./tree-plan.js";
 
 /**
  * A change of one container of the doc, as `diffState` finds and `writeChanges`
@@ -38,6 +38,6 @@ export type TreeChange = {
     kind: "tree";
     container: ContainerID;
     steps: TreeStep[];
-    /** Where the data of the nodes is. */
-    dataSlot: Slot;
+    /** The data of the nodes that are created. */
+    newData: ReadonlyMap<TreeCreateStep, MapContent>;
 };

@@ -177,7 +177,9 @@ export class DocReplica<T> {
             // it with what listeners added.
             this.commit();
             const fork = doc.forkAt(failed);
-            fork.applyDiff(fork.diff(failed, start));
+            const inverse = fork.diff(failed, start);
+            dropMapUpdates(inverse, doc.diff(failed, doc.frontiers()));
+            fork.applyDiff(inverse);
             fork.commit();
             doc.import(fork.export({ mode: "update", from: doc.version() }));
         }
@@ -233,6 +235,20 @@ export class DocReplica<T> {
         }
         this.announcedChanges = this.externalChanges;
         this.host.onExternalChange();
+    }
+}
+
+type DocDiff = ReturnType<LoroDoc["diff"]>;
+
+/** Drop the map fields from `diff` that `newer` sets, too, so that it wins. */
+function dropMapUpdates(diff: DocDiff, newer: DocDiff) {
+    const newerById = new Map(newer);
+    for (const [id, change] of diff) {
+        const other = newerById.get(id);
+        if (change.type !== "map" || other?.type !== "map") continue;
+        for (const key of Object.keys(other.updated)) {
+            delete change.updated[key];
+        }
     }
 }
 

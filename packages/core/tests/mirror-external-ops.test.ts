@@ -88,36 +88,6 @@ describe("external doc operations around setState", () => {
         expectBoth(doc, mirror, { items: ["b"], meta: { x: 1 } });
     });
 
-    it("undoes a write that fails after reaching the doc in part", () => {
-        const doc = createDoc();
-        const mirror = new Mirror({
-            doc,
-            schema: schema({
-                items: schema.LoroList(schema.String()),
-                rows: schema.LoroList(
-                    schema.LoroMap({
-                        x: broken,
-                    }),
-                ),
-            }),
-        });
-        expect(() => {
-            mirror.setState((s) => {
-                s.items.push("c");
-                s.rows.push({ x: 1 });
-            });
-        }).toThrow("write failed");
-        expect(doc.toJSON()).toMatchObject({
-            items: ["a", "b"],
-            rows: [],
-        });
-        mirror.setState((s) => {
-            s.items.splice(s.items.indexOf("b"), 1);
-        });
-        expect(doc.toJSON()).toMatchObject({ items: ["a"], rows: [] });
-        expect(mirror.getState()).toEqual({ items: ["a"], rows: [] });
-    });
-
     it("announces external operations before and separately from its own", () => {
         const { doc, mirror, items } = setup();
         const seen: unknown[] = [];
@@ -578,6 +548,31 @@ describe("random interleavings", () => {
             mirror.dispose();
         }
     });
+
+    it("writes nothing if a transform throws, so that no container is replaced", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                items: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+                rows: schema.LoroList(schema.LoroMap({ x: broken })),
+                tree: schema.LoroTree(schema.LoroMap({ x: broken })),
+            }),
+        });
+        mirror.setState((s) => {
+            s.items.push({ x: 1 });
+        });
+        const before = mirror.getState();
+        const ops = doc.opCount();
+        const node = { id: "", data: { x: 1 }, children: [] };
+        for (const failing of [{ rows: [{ x: 1 }] }, { tree: [node] }]) {
+            expect(() => {
+                mirror.setState({ items: [], ...failing } as never);
+            }).toThrow("write failed");
+        }
+        expect(doc.opCount()).toBe(ops);
+        expect(mirror.getState()).toBe(before);
+    });
 });
 
 describe("ephemeral mode", () => {
@@ -721,34 +716,4 @@ describe("ephemeral mode", () => {
         expect(store.getAllStates()).toEqual({});
         mirror.dispose();
     });
-
-    it.each([true, false])(
-        "undoes only its own part if a listener edits the doc meanwhile (commit: %s)",
-        (commits) => {
-            const doc = createDoc();
-            const mirror = new Mirror({
-                doc,
-                schema: schema({
-                    items: schema.LoroList(schema.String()),
-                    failing: schema.LoroList(schema.LoroMap({ x: broken })),
-                }),
-            });
-            let isFirst = true;
-            doc.subscribe(() => {
-                if (!isFirst) return;
-                isFirst = false;
-                doc.getList("items").insert(0, "external");
-                if (commits) doc.commit();
-            });
-            expect(() => {
-                mirror.setState((s) => {
-                    s.items.push("c");
-                    s.failing.push({ x: 1 });
-                });
-            }).toThrow("write failed");
-            const items = ["external", "a", "b"];
-            expect(doc.toJSON()).toMatchObject({ items, failing: [] });
-            expect(mirror.getState()).toEqual({ items, failing: [] });
-        },
-    );
 });

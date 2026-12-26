@@ -174,4 +174,25 @@ describe("where values are stored", () => {
         doc.import(peer.export({ mode: "update" }));
         expect(mirror.getState()).toEqual({ r: [{ x: 3 }] });
     });
+
+    it("shows the same of several roots with one name as the doc does", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({ doc });
+        const check = () => {
+            doc.commit();
+            expect(mirror.getState()).toEqual(doc.toJSON());
+        };
+        doc.getList("r").push("L");
+        check();
+        doc.getMovableList("r").push("M");
+        check();
+        doc.getList("r").push("L2");
+        check();
+        mirror.setState((s) => {
+            (s as { r: string[] }).r.push("X");
+        });
+        check();
+        doc.getMovableList("r").delete(0, 1);
+        check();
+    });
 });

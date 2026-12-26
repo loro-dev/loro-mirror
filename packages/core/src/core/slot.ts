@@ -5,6 +5,8 @@ import {
     schemaContainsIgnoreField,
 } from "../schema/validators.js";
 import { getChildSchema, schemaContains } from "../schema/resolver.js";
+import { assertStorable } from "./storable.js";
+import { childrenOf, type TreeNodeInput } from "./tree-plan.js";
 import {
     applyDecode,
     applyEncode,
@@ -16,10 +18,22 @@ import {
     valuesEqual,
 } from "./utils.js";
 
-/** How to store a value: as it is, or in a new container that `slot` describes. */
+/** What to write for a value: the value itself, or a new container. */
 export type Stored =
-    | { value: unknown; type?: undefined }
-    | { value: unknown; type: ContainerType; slot: Slot };
+    | { type?: undefined; value: unknown }
+    | (Content & { isMergeable: boolean });
+
+/**
+ * All that a new container contains. Values are encoded already, so writing it runs no code
+ * of the application, which could throw halfway.
+ */
+export type Content =
+    | MapContent
+    | { type: "List" | "MovableList"; items: Stored[] }
+    | { type: "Text"; text: string }
+    | { type: "Tree"; nodes: NodeContent[] };
+export type MapContent = { type: "Map"; fields: Map<string, Stored> };
+type NodeContent = { data: MapContent; children: NodeContent[] };
 
 /**
  * A place in the doc, and all that the schema and the infer options say about what
@@ -126,12 +140,30 @@ export class Slot {
         );
     }
 
-    /** How to store `value`, which must not be undefined, here. */
+    /** What to write for `value` here. */
     store(value: unknown): Stored {
         const type = this.getContainerType(value);
-        return type
-            ? { value, type, slot: this }
-            : { value: applyEncode(this.schema, value) };
+        if (type) {
+            const { isMergeable } = this;
+            return { ...this.getContent(type, value), isMergeable };
+        }
+        const encoded = applyEncode(this.schema, value);
+        if (hasTransform(this.schema)) {
+            assertStorable(encoded, undefined, new Slot(undefined), [
+                "(encoded value)",
+            ]);
+        }
+        return { value: encoded };
+    }
+
+    /** What a map here contains if it has the fields of `value`. */
+    storeFields(value: Record<string, unknown>): MapContent {
+        const fields = new Map<string, Stored>();
+        for (const key of Object.keys(value)) {
+            if (value[key] === undefined || this.isOutsideDoc(key)) continue;
+            fields.set(key, this.child(key).store(value[key]));
+        }
+        return { type: "Map", fields };
     }
 
     /** The value in the state for a plain value of the doc. */
@@ -186,8 +218,38 @@ export class Slot {
         );
     }
 
+    private getContent(type: ContainerType, value: unknown): Content {
+        switch (type) {
+            case "Map":
+                return this.storeFields(value as Record<string, unknown>);
+            case "List":
+            case "MovableList": {
+                const item = this.child();
+                const items = (value as unknown[]).map((x) => item.store(x));
+                return { type, items };
+            }
+            case "Text":
+                return { type, text: value as string };
+            case "Tree": {
+                const data = this.child();
+                const store = (
+                    nodes: readonly TreeNodeInput[],
+                ): NodeContent[] =>
+                    nodes.map((node) => ({
+                        data: data.storeFields(
+                            (node.data ?? {}) as Record<string, unknown>,
+                        ),
+                        children: store(childrenOf(node)),
+                    }));
+                return { type, nodes: store(value as TreeNodeInput[]) };
+            }
+            default:
+                throw new Error(`Cannot create a container of type ${type}`);
+        }
+    }
+
     /** The type of the container that `value` is stored in, if it needs one. */
-    private getContainerType(value: unknown): ContainerType | undefined {
+    getContainerType(value: unknown): ContainerType | undefined {
         const { schema, infer } = this;
         // Ignored items of a list are stored too, but nothing looks inside.
         if (this.isIgnored || hasTransform(schema)) return undefined;
@@ -298,5 +360,5 @@ export function getRootType(
     // Roots can only be containers, so a string can only be a text.
     if (typeof value === "string") return "Text";
     const isContent = Array.isArray(value) || isObject(value);
-    return isContent ? slot.store(value).type : undefined;
+    return isContent ? slot.getContainerType(value) : undefined;
 }

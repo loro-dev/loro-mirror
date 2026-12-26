@@ -1,6 +1,13 @@
 import { CID_KEY } from "../constants.js";
 import type { Slot } from "./slot.js";
-import { deepEqual, getOwn, hasTransform, isObject } from "./utils.js";
+import {
+    applyEncode,
+    deepEqual,
+    getCid,
+    getOwn,
+    hasTransform,
+    isObject,
+} from "./utils.js";
 
 /**
  * Throw if `state` is not what the doc contains, which `expected` is. Ignore values are
@@ -31,11 +38,13 @@ function findDivergence(
         (Array.isArray(a) && Array.isArray(b)) || (isObject(a) && isObject(b));
     if (hasTransform(slot.schema)) {
         // Values such as a URL have nothing to compare, but what is stored for them has.
-        const [storedA, storedB] = [a, b].map((x) => slot.store(x).value);
+        const [storedA, storedB] = [a, b].map((x) =>
+            applyEncode(slot.schema, x),
+        );
         return deepEqual(storedA, storedB) ? undefined : path;
     }
     if (!isComparable) return deepEqual(a, b) ? undefined : path;
-    if (getMember(a, CID_KEY) !== getMember(b, CID_KEY)) {
+    if (getCid(a) !== getCid(b)) {
         return [...path, CID_KEY];
     }
     if (Array.isArray(a) && a.length !== getMember(b, "length")) return path;

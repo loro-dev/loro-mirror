@@ -118,4 +118,21 @@ describe("a container field that was null", () => {
         expect(String(text)).toBe("plain!");
         mirror.checkStateConsistency();
     });
+
+    it.each([
+        [new Uint8Array(), {}],
+        [new Uint8Array([1]), { 0: 1 }],
+        [{}, new Uint8Array()],
+        [new Uint8Array([1]), new Uint8Array([2])],
+    ])("tells binary data and maps apart (%o, %o)", (from, to) => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({ r: schema.LoroMapRecord(schema.Any()) }),
+        });
+        for (const x of [from, to]) {
+            mirror.setState({ r: { x } });
+            expect(doc.toJSON().r.x).toStrictEqual(x);
+        }
+    });
 });

@@ -105,8 +105,14 @@ export function bindContainerIds<T>(
                 bound = [...(child as unknown[])];
             } else {
                 const container = getChild(key);
-                if (!isContainer(container)) continue;
-                bound = bind(container, child, getOwn(old, key), childSlot);
+                if (container === undefined) {
+                    // Nothing was stored, so this is what a new reader sees.
+                    const shown = slot.getDefault(key);
+                    if (!isObject(shown)) continue;
+                    bound = withIgnored(shown, child, childSlot);
+                } else if (!isContainer(container)) continue;
+                else
+                    bound = bind(container, child, getOwn(old, key), childSlot);
             }
             if (bound === child) continue;
             (result ??= copyWithoutCid(value))[key] = bound;
@@ -251,6 +257,24 @@ export function bindContainerIds<T>(
         };
         return bindLevel(matched);
     }
+}
+
+/** A default map with the Ignore values of `value`, which may have been given to it. */
+function withIgnored(
+    shown: Record<string, unknown>,
+    value: unknown,
+    slot: Slot,
+): Record<string, unknown> {
+    const result = { ...shown };
+    for (const key of isObject(value) ? Object.keys(value) : []) {
+        const child = getOwn(value, key);
+        const before = getOwn(shown, key);
+        if (slot.child(key).isIgnored) result[key] = child;
+        else if (isObject(before)) {
+            result[key] = withIgnored(before, child, slot.child(key));
+        }
+    }
+    return result;
 }
 
 function isBindable(item: unknown): boolean {

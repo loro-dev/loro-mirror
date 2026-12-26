@@ -1,7 +1,7 @@
 import { Immer, isDraft, original, setAutoFreeze } from "immer";
 import type { LoroDoc, LoroMap } from "loro-crdt";
 import type { Slot } from "./slot.js";
-import { getCid, isObject } from "./utils.js";
+import { getCid, getOwn, isObject } from "./utils.js";
 
 // Mirror itself accepts frozen values and does not need this. It stays because it is
 // observable: the host application's own `produce` would start to freeze its results,
@@ -129,7 +129,7 @@ class Wrapper implements ProxyHandler<object> {
             if (isObjectValue(next)) {
                 this.markAssigned(key);
             } else if (
-                Object.is(next, this.slot.getDefault(key)) &&
+                Object.is(next, getOwn(original(this.draft), key)) &&
                 this.markAssigned(key)
             ) {
                 // Immer ignores an equal value, so make it see a change.
@@ -254,7 +254,8 @@ class Wrapper implements ProxyHandler<object> {
     private markAssigned(key: string): boolean {
         const base = original(this.draft) as object;
         if (!Object.hasOwn(base, key)) return false;
-        if (this.slot.getDefault(key) === undefined) return false;
+        if (this.slot.schema?.type !== "loro-map") return false;
+        if (this.slot.isOutsideDoc(key)) return false;
         const id = getCid(base);
         const { doc, assigned } = this.session;
         const map = id && (doc.getContainerById(id) as LoroMap | undefined);

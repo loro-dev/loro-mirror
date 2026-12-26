@@ -12,6 +12,7 @@ import { StateEditor, type StateNode } from "./state-editor.js";
 import {
     containerIdToContainerType,
     defineCidProperty,
+    getOwn,
     isObject,
     isReservedKey,
 } from "./utils.js";
@@ -23,7 +24,7 @@ type Diff<Type extends LoroEvent["diff"]["type"]> = Extract<
 
 /**
  * Apply an event to the state, without modifying it. The doc must be at the version
- * that the event leads to. Returns undefined if the event only concerns what the state
+ * that the event leads to, and shows `shownRoots`. Returns undefined if the event only concerns what the state
  * does not take from the doc.
  */
 export function applyEventBatchToState<T extends object>(
@@ -31,8 +32,9 @@ export function applyEventBatchToState<T extends object>(
     state: T,
     batch: LoroEventBatch,
     root: Slot,
+    shownRoots: Record<string, ContainerID>,
 ): T | undefined {
-    const isShown = createFilter(doc, root);
+    const isShown = createFilter(doc, root, shownRoots);
     const events = batch.events.filter(isShown);
     if (events.length === 0) return undefined;
     const applier = new EventApplier(doc, new StateEditor(state));
@@ -41,11 +43,17 @@ export function applyEventBatchToState<T extends object>(
 }
 
 /** Tells whether the state shows the container that an event is about. */
-function createFilter(doc: LoroDoc, root: Slot) {
+function createFilter(
+    doc: LoroDoc,
+    root: Slot,
+    shownRoots: Record<string, ContainerID>,
+) {
     // There may be roots of other types with the same name. A path is the same for both.
     const isShownRoot = (id: ContainerID, name: string | number) => {
         const declared = root.child(name).schema?.getContainerType();
-        return !declared || declared === containerIdToContainerType(id);
+        if (declared) return declared === containerIdToContainerType(id);
+        const shown = getOwn(shownRoots, name);
+        return shown === undefined || shown === id;
     };
     const known = new Map<ContainerID, boolean>();
     const isInShownRoot = (id: ContainerID, name: string | number): boolean => {

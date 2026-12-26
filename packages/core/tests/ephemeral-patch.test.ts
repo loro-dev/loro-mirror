@@ -1,8 +1,4 @@
-import {
-    Mirror,
-    UpdateMetadata,
-    UpdateSource,
-} from "../src/core/mirror.js";
+import { Mirror, UpdateMetadata, UpdateSource } from "../src/core/mirror.js";
 import { schema } from "../src/schema/index.js";
 import { LoroDoc, EphemeralStore, ContainerID, LoroMap } from "loro-crdt";
 import { describe, expect, it, vi, afterEach } from "vitest";
@@ -107,7 +103,6 @@ afterEach(() => {
 });
 
 describe("setState with ephemeral routing", () => {
-
     it("should emit a single local notification for one ephemeral setState call", () => {
         const { mirror } = createSimpleSetup();
         const sources: UpdateSource[] = [];
@@ -179,7 +174,6 @@ describe("setState with ephemeral routing", () => {
 });
 
 describe("finalizeEphemeralPatches", () => {
-
     it("should skip values that were overwritten by remote peer", () => {
         const { doc, eph, mirror } = createSimpleSetup();
 
@@ -192,7 +186,9 @@ describe("finalizeEphemeralPatches", () => {
 
         // Simulate remote peer overwriting the ephemeral value
         const canvasContainerId = doc.getMap("canvas").id;
-        const currentPatch = eph.get(canvasContainerId) as Record<string, unknown> | undefined;
+        const currentPatch = eph.get(canvasContainerId) as
+            | Record<string, unknown>
+            | undefined;
         if (currentPatch) {
             eph.set(canvasContainerId, { ...currentPatch, x: 999 } as any);
         }
@@ -204,7 +200,6 @@ describe("finalizeEphemeralPatches", () => {
 
         mirror.dispose();
     });
-
 });
 
 describe("EphemeralStore remote changes", () => {
@@ -240,7 +235,6 @@ describe("EphemeralStore remote changes", () => {
 
         mirror.dispose();
     });
-
 });
 
 describe("patchEphemeral fast path", () => {
@@ -307,7 +301,6 @@ describe("patchEphemeral fast path", () => {
 
         mirror.dispose();
     });
-
 });
 
 describe("FROM_LORO with ephemeral overlay", () => {
@@ -438,7 +431,6 @@ describe("Drag-and-drop simulation", () => {
 
         mirror.dispose();
     });
-
 });
 
 describe("Debounce behavior", () => {
@@ -452,7 +444,9 @@ describe("Debounce behavior", () => {
         const TIMEOUT = 200;
 
         mirror.setState(
-            (s) => { s.canvas.x = 10; },
+            (s) => {
+                s.canvas.x = 10;
+            },
             { finalizeTimeout: TIMEOUT },
         );
 
@@ -461,7 +455,9 @@ describe("Debounce behavior", () => {
         expect(doc.getMap("canvas").toJSON().x).toBe(0);
 
         mirror.setState(
-            (s) => { s.canvas.x = 20; },
+            (s) => {
+                s.canvas.x = 20;
+            },
             { finalizeTimeout: TIMEOUT },
         );
 
@@ -481,7 +477,9 @@ describe("Debounce behavior", () => {
         const { doc, mirror } = createSimpleSetup();
 
         mirror.setState(
-            (s) => { s.canvas.x = 99; },
+            (s) => {
+                s.canvas.x = 99;
+            },
             { finalizeTimeout: 500 },
         );
 
@@ -493,11 +491,9 @@ describe("Debounce behavior", () => {
 
         // No errors thrown
     });
-
 });
 
 describe("Remote ephemeral isolation", () => {
-
     it("should not leak ephemeral values into baseState after mixed changes", () => {
         const { doc, eph, mirror } = createTestSetup();
 
@@ -579,7 +575,9 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         const { doc, eph, mirror } = createRichSetup();
 
         mirror.setState(
-            (s) => { s.settings.count = 42; },
+            (s) => {
+                s.settings.count = 42;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -589,12 +587,14 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         expect(doc.getMap("settings").toJSON().count).toBe(0);
         // EphemeralStore has it
         const allStates = eph.getAllStates();
-        const settingsKey = Object.keys(allStates).find(k => {
+        const settingsKey = Object.keys(allStates).find((k) => {
             const p = allStates[k] as Record<string, unknown>;
             return p && "count" in p;
         });
         expect(settingsKey).toBeDefined();
-        expect((allStates[settingsKey!] as Record<string, unknown>).count).toBe(42);
+        expect((allStates[settingsKey!] as Record<string, unknown>).count).toBe(
+            42,
+        );
 
         mirror.dispose();
     });
@@ -603,7 +603,9 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         const { doc, eph, mirror } = createRichSetup();
 
         mirror.setState(
-            (s) => { s.settings.title = "New Title"; },
+            (s) => {
+                s.settings.title = "New Title";
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -611,7 +613,7 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         expect(doc.getMap("settings").toJSON().title).toBe("Docs");
 
         const allStates = eph.getAllStates();
-        const settingsKey = Object.keys(allStates).find(k => {
+        const settingsKey = Object.keys(allStates).find((k) => {
             const p = allStates[k] as Record<string, unknown>;
             return p && "title" in p;
         });
@@ -624,7 +626,9 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         const { doc, eph, mirror } = createRichSetup();
 
         mirror.setState(
-            (s) => { s.settings.darkMode = true; },
+            (s) => {
+                s.settings.darkMode = true;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -632,7 +636,7 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         expect(doc.getMap("settings").toJSON().darkMode).toBe(false);
 
         const allStates = eph.getAllStates();
-        const settingsKey = Object.keys(allStates).find(k => {
+        const settingsKey = Object.keys(allStates).find((k) => {
             const p = allStates[k] as Record<string, unknown>;
             return p && "darkMode" in p;
         });
@@ -645,7 +649,9 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
         const { doc, mirror } = createRichSetup();
 
         mirror.setState(
-            (s) => { (s.settings as any).title = null; },
+            (s) => {
+                (s.settings as any).title = null;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -702,9 +708,9 @@ describe("Ephemeral routing: only existing LoroMap key primitives go to Eph", ()
 
         mirror.setState(
             (s) => {
-                s.settings.count = 77;         // → Eph
-                s.settings.darkMode = true;     // → Eph
-                (s as any).notes = "Updated";   // → LoroDoc
+                s.settings.count = 77; // → Eph
+                s.settings.darkMode = true; // → Eph
+                (s as any).notes = "Updated"; // → LoroDoc
             },
             { finalizeTimeout: 50_000 },
         );
@@ -729,11 +735,17 @@ describe("finalizeEphemeralPatches flushes all pending to LoroDoc", () => {
 
         // Multiple ephemeral patches
         mirror.setState(
-            (s) => { s.canvas.x = 50; s.canvas.y = 75; },
+            (s) => {
+                s.canvas.x = 50;
+                s.canvas.y = 75;
+            },
             { finalizeTimeout: 50_000 },
         );
         mirror.setState(
-            (s) => { s.canvas.width = 200; s.canvas.height = 150; },
+            (s) => {
+                s.canvas.width = 200;
+                s.canvas.height = 150;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -797,7 +809,9 @@ describe("finalizeEphemeralPatches flushes all pending to LoroDoc", () => {
         const { doc, mirror } = createSimpleSetup();
 
         mirror.setState(
-            (s) => { s.canvas.x = 42; },
+            (s) => {
+                s.canvas.x = 42;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -819,7 +833,9 @@ describe("finalizeEphemeralPatches flushes all pending to LoroDoc", () => {
 
         // First round of ephemeral patches
         mirror.setState(
-            (s) => { s.canvas.x = 50; },
+            (s) => {
+                s.canvas.x = 50;
+            },
             { finalizeTimeout: 50_000 },
         );
         mirror.finalizeEphemeralPatches();
@@ -827,7 +843,9 @@ describe("finalizeEphemeralPatches flushes all pending to LoroDoc", () => {
 
         // Second round
         mirror.setState(
-            (s) => { s.canvas.x = 100; },
+            (s) => {
+                s.canvas.x = 100;
+            },
             { finalizeTimeout: 50_000 },
         );
 
@@ -844,7 +862,6 @@ describe("finalizeEphemeralPatches flushes all pending to LoroDoc", () => {
 });
 
 describe("$cid preservation", () => {
-
     it("should preserve $cid on list item maps after ephemeral compose", () => {
         const { mirror } = createTestSetup();
 
@@ -914,12 +931,11 @@ describe("Regression: remote ephemeral not committed by unrelated local ephemera
         // Check LoroDoc directly
         const loroMap = doc.getList("items").get(0) as LoroMap;
         expect(loroMap.get("y")).toBe(100); // local was committed
-        expect(loroMap.get("x")).toBe(0);   // remote was NOT committed
+        expect(loroMap.get("x")).toBe(0); // remote was NOT committed
     });
 });
 
 describe("Regression: schema.Ignore() fields preserved with ephemeralStore", () => {
-
     it("should not drop Ignore fields during ephemeral updates", () => {
         const doc = new LoroDoc();
         const eph = new EphemeralStore();
@@ -940,27 +956,32 @@ describe("Regression: schema.Ignore() fields preserved with ephemeralStore", () 
 
         // Add an item
         mirror.setState({ items: [{ x: 0 }] } as never);
-        expect((mirror.getState() as Record<string, unknown>).cache).toBe("important");
+        expect((mirror.getState() as Record<string, unknown>).cache).toBe(
+            "important",
+        );
 
         // Ephemeral update
         mirror.setState(((s: Record<string, unknown>) => {
             (s.items as Array<Record<string, unknown>>)[0].x = 50;
         }) as never);
-        expect((mirror.getState() as Record<string, unknown>).cache).toBe("important");
+        expect((mirror.getState() as Record<string, unknown>).cache).toBe(
+            "important",
+        );
 
         // Finalize
         mirror.finalizeEphemeralPatches();
-        expect((mirror.getState() as Record<string, unknown>).cache).toBe("important");
+        expect((mirror.getState() as Record<string, unknown>).cache).toBe(
+            "important",
+        );
     });
 });
 
 describe("ephemeral values that a doc write replaces", () => {
     const recordSchema = schema({
         shapes: schema.LoroMapRecord(schema.Any()),
-        slots: schema.LoroMapRecord(
-            schema.LoroMap({ x: schema.Number() }),
-            { mergeableMapChildContainers: true },
-        ),
+        slots: schema.LoroMapRecord(schema.LoroMap({ x: schema.Number() }), {
+            mergeableMapChildContainers: true,
+        }),
     });
 
     function setup() {
@@ -1182,5 +1203,67 @@ describe("ephemeral values in special places", () => {
         expect(mirror.getState().list).toEqual(shown);
         mirror.finalizeEphemeralPatches();
         expect(doc.toJSON().list).toEqual(shown);
+    });
+
+    it("does not store values of others with copies or in another tree", () => {
+        const doc = new LoroDoc();
+        const eph = new EphemeralStore();
+        const item = schema.LoroMap({
+            id: schema.String(),
+            x: schema.Number(),
+        });
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: eph,
+            schema: schema({
+                list: schema.LoroList(item, (it) => it.id),
+                from: schema.LoroTree(item),
+                to: schema.LoroTree(item),
+            }),
+        });
+        const node = { id: "", data: { id: "n", x: 1 }, children: [] };
+        mirror.setState({
+            list: ["a", "b"].map((id) => ({ id, x: 1 })),
+            from: [{ ...node, children: [node] }],
+        } as never);
+        const remote = new EphemeralStore();
+        const { list, from } = mirror.getState();
+        const parent = from[0];
+        for (const map of [...list, parent.data, parent.children[0].data]) {
+            remote.set(map.$cid, { x: 11 });
+        }
+        eph.apply(remote.encodeAll());
+        expect(mirror.getState().list[0].x).toBe(11);
+        mirror.setState((s) => {
+            const copies = s.list.map((it) => ({ ...it })).reverse();
+            s.list.splice(0, 2, ...copies);
+            s.to.push(...s.from.splice(0));
+        });
+        expect(doc.toJSON()).toMatchObject({
+            list: [
+                { id: "b", x: 1 },
+                { id: "a", x: 1 },
+            ],
+            to: [{ meta: { x: 1 }, children: [{ meta: { x: 1 } }] }],
+        });
+    });
+
+    it("ignores values for a map in another root with the same name", () => {
+        const doc = new LoroDoc();
+        const eph = new EphemeralStore();
+        const other = doc.getMovableList("r").insertContainer(0, new LoroMap());
+        other.set("x", 5);
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: eph,
+            schema: schema({
+                r: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+            }),
+        });
+        mirror.setState({ r: [{ x: 1 }] });
+        const remote = new EphemeralStore();
+        remote.set(other.id, { x: 55 });
+        eph.apply(remote.encodeAll());
+        expect(mirror.getState().r).toEqual([{ x: 1 }]);
     });
 });

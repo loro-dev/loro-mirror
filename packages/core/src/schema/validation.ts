@@ -1,6 +1,12 @@
 import { CID_KEY } from "../constants.js";
 import { findChangedRange, getItemSet } from "../core/list-plan.js";
-import { applyEncode, getOwn, getTransform, isObject } from "../core/utils.js";
+import {
+    applyEncode,
+    getCid,
+    getOwn,
+    getTransform,
+    isObject,
+} from "../core/utils.js";
 import type { BaseSchemaType, LoroTreeSchema, SchemaType } from "./types.js";
 import {
     isLoroListSchema,
@@ -51,7 +57,7 @@ export function validate(
     const checkFields = (definition: Record<string, SchemaType>) => {
         const before = isObject(previous) ? previous : undefined;
         const isSameMap =
-            before && before[CID_KEY] === (value as typeof before)[CID_KEY];
+            before && getCid(before) === (value as typeof before)[CID_KEY];
         for (const key of Object.keys(definition)) {
             const child = getOwn(value, key);
             // That another map lacks a field does not excuse this one.
@@ -179,12 +185,10 @@ function matchPreviousItems(previous: unknown) {
         if (items.length === 0) return NO_PREVIOUS;
         const id = isObject(item) ? item[CID_KEY] : undefined;
         const atIndex = items[index];
-        if (id && isObject(atIndex) && atIndex[CID_KEY] === id) return atIndex;
+        if (id && getCid(atIndex) === id) return atIndex;
         if (getItemSet(items).has(item)) return item;
         if (id === undefined) return NO_PREVIOUS;
-        byId ??= new Map(
-            items.map((old) => [isObject(old) ? old[CID_KEY] : undefined, old]),
-        );
+        byId ??= new Map(items.map((old) => [getCid(old), old]));
         return byId.has(id) ? byId.get(id) : NO_PREVIOUS;
     };
 }

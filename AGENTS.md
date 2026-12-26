@@ -91,6 +91,10 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
 - Write to and commit the doc only inside `replica.transact(tx => tx.write(...))`, with
   `writeChanges`. Compute what to write inside the same `transact`. Nothing enforces
   this for code that holds `this.doc`; reading from `this.doc` is fine.
+- All code of the application, such as `encode`, has to run in `diffState`, before the first
+  operation. That is why a `Stored` has the finished content of a new container. An error
+  halfway can only be undone by writing again, which gives deleted containers a new id and
+  loses what peers edit in them. `DocReplica` does it as a last resort.
 - Never commit an empty transaction; that discards the user's
   `doc.setNextCommitOptions()`.
 - An `edit` that throws must leave no operations behind: `write` undoes them. An inverse
@@ -109,7 +113,8 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   in it, never assume that it is empty.
 
 - Never write an ephemeral value of another peer to the doc. The state that `setState`
-  works on shows them, so a map that is stored again needs `EphemeralPatches.uncover`.
+  works on shows them, so `Differ` passes everything that is stored in a new
+  container through `uncover`.
 
 **Reading and events**
 
@@ -121,7 +126,8 @@ Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` make
   included. Apply such paths to the state only inside `replica.view` or
   `transact`, where both are at the same version.
 - A doc may have several roots with the same name but other types, and the paths of
-  events do not tell them apart. Go by the container id.
+  events do not tell them apart. Go by the container id. Without a schema, the doc decides
+  which one it shows, and may change its mind.
 - `DocReplicaHost.onChange` runs mid-operation and must not call user code.
 - Peers can write any key and any value. Skip `isReservedKey` keys wherever a map is
   read or an event path is followed, and look up keys with `getOwn`, never with `in` or

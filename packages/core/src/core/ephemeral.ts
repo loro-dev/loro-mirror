@@ -5,9 +5,10 @@ import {
     type LoroDoc,
     type LoroMap,
 } from "loro-crdt";
-import type { Change, ListChange, MapSet } from "./changes.js";
+import type { Change, MapSet } from "./changes.js";
 import { DebounceTimer } from "./debounce-timer.js";
-import type { Slot, Stored } from "./slot.js";
+import type { Uncover } from "./diff.js";
+import type { Slot } from "./slot.js";
 import { StateEditor } from "./state-editor.js";
 import { getCid, getOwn, hasTransform, isObject } from "./utils.js";
 
@@ -24,7 +25,9 @@ export type PatchDelta = {
 };
 
 /** A change that can be made in the EphemeralStore instead of the doc. */
-export type EphemeralChange = MapSet;
+export type EphemeralChange = MapSet & {
+    stored: { type?: undefined; value: unknown };
+};
 
 /**
  * Temporary values that cover those of the doc. They live in the EphemeralStore, as one
@@ -162,6 +165,8 @@ export class EphemeralPatches {
             const map = editor.get(path);
             const baseMap = baseEditor.get(path);
             if (!isObject(map) || !isObject(baseMap)) continue;
+            // Another root with the same name has the same path.
+            if (getCid(map) !== container) continue;
             const slot = this.root.at(path);
             for (const key of Object.keys({ ...previous, ...next })) {
                 // A key that was deleted concurrently does not come back.
@@ -178,15 +183,12 @@ export class EphemeralPatches {
     }
 
     /**
-     * `changes` without the values that only other peers gave to maps which are stored
-     * again, as those of a list are if they change their order. It is not up to this peer
-     * to write them to the doc. `covered` is the covered version of `base`.
+     * Maps that are stored again, as those of a list are if they change their order, show
+     * values that other peers gave them. It is not up to this peer to write these to the
+     * doc, so this replaces them by what the doc has. `covered` is the covered version of
+     * `base`.
      */
-    uncover(
-        changes: readonly Change[],
-        covered: object,
-        base: object,
-    ): readonly Change[] {
+    createUncover(covered: object, base: object): Uncover | undefined {
         /** For every map, what the state shows and what the doc has instead. */
         const foreign = new Map<ContainerID, { shown: Patch; stored: Patch }>();
         for (const [id, patch] of this.patches) {
@@ -204,17 +206,24 @@ export class EphemeralPatches {
             };
             foreign.set(id, { shown: pick(covered), stored: pick(base) });
         }
-        if (foreign.size === 0) return changes;
+        if (foreign.size === 0) return undefined;
 
-        const uncoverValue = (value: unknown, slot: Slot): unknown => {
+        const uncover: Uncover = (value, slot, old) => {
             if (slot.isIgnored || hasTransform(slot.schema)) return value;
             if (Array.isArray(value)) {
+                const isSameLength =
+                    Array.isArray(old) && old.length === value.length;
                 return value.map((item, i) =>
-                    uncoverValue(item, slot.member(i)),
+                    uncover(
+                        item,
+                        slot.member(i),
+                        isSameLength ? old[i] : undefined,
+                    ),
                 );
             }
             if (!isObject(value)) return value;
-            const id = getCid(value);
+            // A copy that the caller made has no id.
+            const id = getCid(value) ?? getCid(old);
             const patch = id && foreign.get(id);
             const result: Patch = {};
             for (const [key, child] of Object.entries(value)) {
@@ -224,30 +233,11 @@ export class EphemeralPatches {
                     patch.shown[key] === child;
                 result[key] = isForeign
                     ? patch.stored[key]
-                    : uncoverValue(child, slot.member(key));
+                    : uncover(child, slot.member(key), getOwn(old, key));
             }
             return result;
         };
-        const uncoverStored = (stored: Stored): Stored =>
-            stored.type
-                ? { ...stored, value: uncoverValue(stored.value, stored.slot) }
-                : stored;
-        const uncoverItems = (items: ListChange["insertions"]) =>
-            items.map(({ index, stored }) => ({
-                index,
-                stored: uncoverStored(stored),
-            }));
-        return changes.map((change) => {
-            if (change.kind === "set") {
-                return { ...change, stored: uncoverStored(change.stored) };
-            }
-            if (change.kind !== "list") return change;
-            return {
-                ...change,
-                insertions: uncoverItems(change.insertions),
-                replacements: uncoverItems(change.replacements),
-            };
-        });
+        return uncover;
     }
 
     /**

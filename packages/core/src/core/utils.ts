@@ -211,6 +211,15 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 
         return true;
     }
+    // Loro stores binary data as a value of its own type.
+    if (a instanceof Uint8Array || b instanceof Uint8Array) {
+        return (
+            a instanceof Uint8Array &&
+            b instanceof Uint8Array &&
+            a.length === b.length &&
+            a.every((byte, i) => byte === b[i])
+        );
+    }
     // Handle Date objects
     if (a instanceof Date && b instanceof Date) {
         return a.getTime() === b.getTime();
@@ -260,7 +269,7 @@ export function reuseUnchanged<T>(previous: T, next: T): T {
     }
     if (!isListOrRecord(previous) || !isListOrRecord(next)) return next;
     if (Array.isArray(previous) !== Array.isArray(next)) return next;
-    if (previous[CID_KEY] !== next[CID_KEY]) return next;
+    if (getCid(previous) !== getCid(next)) return next;
 
     const counterpartOf = Array.isArray(previous)
         ? matchListItems(previous)
@@ -280,7 +289,7 @@ export function reuseUnchanged<T>(previous: T, next: T): T {
 /** Find an item's predecessor by container or tree node id, else by index. */
 function matchListItems(previous: unknown[]) {
     const idOf = (item: unknown) =>
-        isListOrRecord(item) ? (item[CID_KEY] ?? item.id) : undefined;
+        isListOrRecord(item) ? (getCid(item) ?? item.id) : undefined;
     let byId: Map<unknown, unknown> | undefined;
     return (index: string, item: unknown) => {
         const id = idOf(item);

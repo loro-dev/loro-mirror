@@ -119,3 +119,27 @@ it("a plain object of a peer does not pass for the container that its $cid names
     });
     mirror.checkStateConsistency();
 });
+
+it("a plain object is not taken for the item that its $cid names", () => {
+    const doc = new LoroDoc();
+    const list = doc.getList("rows");
+    const real = list.pushContainer(new LoroMap());
+    real.set("id", "B");
+    list.insert(0, { id: "A", $cid: real.id });
+    doc.commit();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            rows: schema.LoroList(
+                schema.LoroMap({ id: schema.String(), n: schema.Number() }),
+                (row) => row.id,
+            ),
+        }),
+    });
+    mirror.setState((s) => {
+        s.rows.shift();
+        s.rows[0].n = 1;
+    });
+    expect(mirror.getState().rows).toEqual([{ id: "B", n: 1 }]);
+    expect(mirror.getState().rows[0].$cid).toBe(real.id);
+});

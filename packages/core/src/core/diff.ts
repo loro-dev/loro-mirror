@@ -1,5 +1,4 @@
 import {
-    type Container,
     type ContainerID,
     isContainer,
     type LoroDoc,
@@ -14,8 +13,12 @@ import { treeNodeDataId } from "./container-ids.js";
 import { readContainer } from "./doc-reader.js";
 import type { DraftUsage } from "./draft.js";
 import { planList } from "./list-plan.js";
-import { canHold, getRootType, type Slot } from "./slot.js";
-import { planTree, type TreeNodeInput } from "./tree-plan.js";
+import { canHold, getRootType, type MapContent, type Slot } from "./slot.js";
+import {
+    planTree,
+    type TreeCreateStep,
+    type TreeNodeInput,
+} from "./tree-plan.js";
 import {
     deepEqual,
     getCid,
@@ -28,35 +31,26 @@ import {
 type MapValue = Record<string, unknown>;
 
 /**
- * Find the changes that make the doc contain `next`, given that it contains `old`.
- * `updated` tells what an updater did with the draft of `old`, if there was one.
+ * Replaces values in `value`, which gets stored in a new container at `slot`, by what the
+ * doc should have. `old` is what the value continues, if known.
+ */
+export type Uncover = (value: unknown, slot: Slot, old?: unknown) => unknown;
+
+/**
+ * Find the changes that make the doc contain `next`, given that it contains `old`. This runs
+ * all code of the application that is needed for it, such as encoders.
+ *
+ * `usage` tells what an updater did with the draft of `old`, if there was one.
  */
 export function diffState(
     doc: LoroDoc,
     old: object,
     next: object,
     root: Slot,
-    updated?: DraftUsage,
+    options: { usage?: DraftUsage; uncover?: Uncover } = {},
 ): Change[] {
-    const differ = new Differ(doc, updated);
+    const differ = new Differ(doc, options.usage, options.uncover);
     differ.diffRoots(old as MapValue, next as MapValue, root);
-    return differ.changes;
-}
-
-/**
- * Find the changes that make `container` contain `value`. Pass `isNew` if it was just
- * created and so is empty. A mergeable container is not: it has its old content if it
- * is created again.
- */
-export function diffContents(
-    doc: LoroDoc,
-    container: Container,
-    value: unknown,
-    slot: Slot,
-    isNew: boolean,
-): Change[] {
-    const differ = new Differ(doc);
-    differ.diffContents(container, value, slot, isNew);
     return differ.changes;
 }
 
@@ -65,7 +59,8 @@ class Differ {
 
     constructor(
         private readonly doc: LoroDoc,
-        private readonly updated?: DraftUsage,
+        private readonly usage?: DraftUsage,
+        private readonly uncover: Uncover = (value) => value,
     ) {}
 
     /** Roots cannot be deleted, so one that `next` lacks is left alone. */
@@ -87,21 +82,12 @@ class Differ {
             }
             const container = getRootContainerByType(this.doc, key, type);
             if (!this.diffInside(container, getOwn(old, key), value, slot)) {
-                this.diffContents(container, value, slot, false);
+                const current = readContainer(container, slot, {
+                    addDefaults: false,
+                });
+                this.diffInside(container, current, value, slot);
             }
         }
-    }
-
-    diffContents(
-        container: Container,
-        value: unknown,
-        slot: Slot,
-        isNew: boolean,
-    ) {
-        const current = isNew
-            ? EMPTY[container.kind() as keyof typeof EMPTY]
-            : readContainer(container, slot, { addDefaults: false });
-        this.diffInside(container, current, value, slot);
     }
 
     /**
@@ -188,7 +174,8 @@ class Differ {
 
         let map: LoroMap | undefined;
         const set = (key: string, value: unknown) => {
-            const stored = slot.child(key).store(value);
+            const child = slot.child(key);
+            const stored = child.store(this.uncover(value, child));
             this.changes.push({ kind: "set", container: id, key, stored });
         };
         for (const key of Object.keys(next)) {
@@ -227,7 +214,7 @@ class Differ {
         old: unknown,
         next: unknown,
     ): old is MapValue & { [CID_KEY]?: undefined } {
-        return isObject(old) && isObject(next) && !!this.updated?.seen.has(old);
+        return isObject(old) && isObject(next) && !!this.usage?.seen.has(old);
     }
 
     /**
@@ -239,14 +226,18 @@ class Differ {
         next: unknown,
         slot: Slot,
     ): MapValue | undefined {
-        const assignedKeys = this.updated?.assigned.get(old);
+        const assignedKeys = this.usage?.assigned.get(old);
         const result: MapValue = {};
         for (const [key, value] of Object.entries(next as MapValue)) {
             if (value === undefined || slot.isOutsideDoc(key)) continue;
             const before = getOwn(old, key);
+            // The map as a whole may have other defaults than its fields. The state shows
+            // those of the fields as soon as the map exists.
+            const isImplied =
+                value === before && deepEqual(value, slot.getDefault(key));
             if (assignedKeys?.has(key)) result[key] = value;
-            else if (value === before) continue;
-            else if (this.isEditedDefault(before, value)) {
+            else if (isImplied) continue;
+            else if (value !== before && this.isEditedDefault(before, value)) {
                 const child = slot.child(key);
                 const edited = this.getEditedFields(before, value, child);
                 if (edited) result[key] = edited;
@@ -269,13 +260,15 @@ class Differ {
         next: MapValue,
         slot: Slot,
     ): (key: string) => boolean {
-        const assignedKeys = this.updated?.assigned.get(old);
+        const assignedKeys = this.usage?.assigned.get(old);
         // Rule out most maps without asking the doc.
         const isInitialized =
             CID_KEY in old &&
             !(CID_KEY in next) &&
-            Object.keys(old).every((key) =>
-                deepEqual(old[key], slot.getDefault(key)),
+            Object.keys(old).every(
+                (key) =>
+                    slot.isOutsideDoc(key) ||
+                    deepEqual(old[key], slot.getDefault(key)),
             ) &&
             (this.doc.getContainerById(id) as LoroMap | undefined)?.size === 0;
         if (isInitialized) return () => false;
@@ -302,16 +295,19 @@ class Differ {
                 ? (a, b) => item.isEqual(a, b)
                 : undefined,
         });
-        const store = (index: number) => ({
-            index,
-            stored: item.store(next[index]),
-        });
+        const store = (index: number, oldIndex?: number) => {
+            const before = oldIndex === undefined ? undefined : old[oldIndex];
+            const value = this.uncover(next[index], item, before);
+            return { index, stored: item.store(value) };
+        };
         const change: ListChange = {
             kind: "list",
             container: list.id,
             deletions: plan.deletions,
             moves: plan.moves,
-            insertions: plan.insertions.map(store),
+            insertions: plan.insertions.map((x) =>
+                store(x.newIndex, x.oldIndex),
+            ),
             replacements: [],
         };
         this.changes.push(change);
@@ -327,7 +323,7 @@ class Differ {
                 list.get(oldIndex),
             );
             if (isDone) continue;
-            change.replacements.push(store(newIndex));
+            change.replacements.push(store(newIndex, oldIndex));
         }
     }
 
@@ -341,7 +337,13 @@ class Differ {
         const { steps, kept } = planTree(old, next);
         const dataSlot = slot.child();
         if (steps.length > 0) {
-            this.changes.push({ kind: "tree", container: id, steps, dataSlot });
+            const newData = new Map<TreeCreateStep, MapContent>();
+            for (const step of steps) {
+                if (step.type !== "create") continue;
+                const data = this.uncover(step.node.data ?? {}, dataSlot);
+                newData.set(step, dataSlot.storeFields(data as MapValue));
+            }
+            this.changes.push({ kind: "tree", container: id, steps, newData });
         }
         for (const node of kept) {
             this.diffMap(
@@ -353,8 +355,6 @@ class Differ {
         }
     }
 }
-
-const EMPTY = { Map: {}, List: [], MovableList: [], Tree: [], Text: "" };
 
 /** Others are never stored in a container, so there is no need to look for one. */
 function mayBeInContainer(value: unknown): boolean {

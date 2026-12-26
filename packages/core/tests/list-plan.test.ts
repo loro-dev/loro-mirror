@@ -1,5 +1,7 @@
+import type { ContainerID } from "loro-crdt";
 import { describe, expect, it } from "vitest";
 import { type ListPlan, planList } from "../src/core/list-plan.js";
+import { defineCidProperty } from "../src/core/utils.js";
 
 /** Every list of up to `length` items out of these. */
 function allLists(items: string[], length: number): string[][] {
@@ -18,7 +20,10 @@ function apply(plan: ListPlan, oldItems: unknown[], newItems: unknown[]) {
     for (const { from, to } of plan.moves) {
         list.splice(to, 0, ...list.splice(from, 1));
     }
-    for (const index of plan.insertions) list.splice(index, 0, newItems[index]);
+    for (const { newIndex, oldIndex } of plan.insertions) {
+        list.splice(newIndex, 0, newItems[newIndex]);
+        if (oldIndex !== undefined) expect(plan.deletions).toContain(oldIndex);
+    }
     for (const { oldIndex, newIndex } of plan.updates) {
         // What is updated must have been put in its place by the steps before.
         expect(list[newIndex]).toBe(oldItems[oldIndex]);
@@ -84,14 +89,19 @@ describe("planList", () => {
     });
 
     it("prefers the container over the id", () => {
-        const [first, second] = ["1@1", "2@1"].map((id) => ({
-            id: "same",
-            $cid: `cid:${id}:Map`,
-        }));
-        const plan = planList([first, second], [{ ...second }], {
-            canMove: false,
-            idSelector: (item) => (item as { id: string }).id,
-        });
+        const item = (cid: ContainerID) => {
+            const map = { id: "same" };
+            defineCidProperty(map, cid);
+            return map;
+        };
+        const plan = planList(
+            [item("cid:1@1:Map"), item("cid:2@1:Map")],
+            [item("cid:2@1:Map")],
+            {
+                canMove: false,
+                idSelector: (item) => (item as { id: string }).id,
+            },
+        );
         expect(plan).toEqual({
             deletions: [0],
             moves: [],

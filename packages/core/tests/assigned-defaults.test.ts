@@ -335,3 +335,86 @@ describe("editing a nested map that only exists as a default", () => {
         expect(mirrorA.getState().m.a).toMatchObject({ y: 2, ui: "hover" });
     });
 });
+
+describe("a map with defaults of its own", () => {
+    const setupNested = () => {
+        const doc = new LoroDoc();
+        const nested = schema.LoroMap(
+            {
+                x: schema.Number(),
+                y: schema.Number(),
+                z: schema.Number({ required: false, defaultValue: 5 }),
+                ui: schema.Ignore(),
+            },
+            { defaultValue: { x: 10, y: 20 } as never },
+        );
+        const inherit = schema.LoroMap({
+            z: schema.Number({ required: false, defaultValue: 5 }),
+            ui: schema.Ignore(),
+        });
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                m: schema.LoroMap({
+                    a: nested,
+                    b: schema.LoroMap({ c: inherit }),
+                    ui: schema.Ignore(),
+                    n: schema.Number(),
+                }),
+            }),
+            checkStateConsistency: true,
+        });
+        return { doc, mirror };
+    };
+
+    it("keeps showing them once the map is stored", () => {
+        const { doc, mirror } = setupNested();
+        mirror.setState((s) => {
+            s.m.a.x = 11;
+        });
+        expect(mirror.getState().m.a).toMatchObject({ x: 11, y: 20 });
+        expect(doc.toJSON()).toMatchObject({ m: { a: { x: 11, y: 20 } } });
+    });
+
+    it("stores one of them that is assigned", () => {
+        const { doc, mirror } = setupNested();
+        mirror.setState((s) => {
+            s.m.a.y = 20;
+        });
+        expect(doc.toJSON().m.a).toMatchObject({ y: 20 });
+    });
+
+    it.each<[string, (c: { z?: number }) => void]>([
+        [
+            "deleting",
+            (c) => {
+                delete c.z;
+            },
+        ],
+        [
+            "assigning undefined to",
+            (c) => {
+                c.z = undefined;
+            },
+        ],
+    ])("%s a default brings it back", (_name, edit) => {
+        const { doc, mirror } = setupNested();
+        mirror.setState((s) => {
+            s.m.b.c.ui = "kept";
+        });
+        mirror.setState((s) => {
+            edit(s.m.b.c);
+        });
+        expect(mirror.getState().m.b.c).toEqual({ z: 5, ui: "kept" });
+        expect(doc.toJSON()).toEqual({ m: {} });
+    });
+
+    it("an Ignore value does not make a map count as initialized", () => {
+        const { doc, mirror } = setupNested();
+        mirror.setState((s) => {
+            s.m.ui = "hover";
+        });
+        mirror.setState({ m: { n: 0 } as never });
+        expect(doc.toJSON()).toEqual({ m: { n: 0 } });
+    });
+});

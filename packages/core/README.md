@@ -73,7 +73,7 @@ Trees are advanced usage; see Advanced: Trees at the end.
 - Constructor: `new Mirror({ doc, schema?, initialState?, validateUpdates?=true, ignoreUnknownProperties?=false, debug?=false, checkStateConsistency?=false, inferOptions? })`
     - doc: LoroDoc to sync with
     - schema: Root schema; enables validation and typed defaults
-    - initialState: The shape of roots that the doc lacks, and the values of `Ignore` fields. Nothing is written to the doc, so other content is not used; write it with `setState`.
+    - initialState: The shape of roots that the doc lacks, and the values of `Ignore` roots. Nothing is written to the doc, so other content is not used; write it with `setState`.
     - validateUpdates: Validate on `setState`
     - ignoreUnknownProperties: Tolerate doc properties the schema does not declare (e.g. written by newer schema versions): undeclared root keys are mirrored into state and `validateUpdates` no longer fails on `Unknown property`. State stays the source of truth — unknown keys removed from state are deleted from the doc as usual.
     - debug: Has no effect. Kept for compatibility
