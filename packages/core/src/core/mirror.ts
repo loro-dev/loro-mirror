@@ -2803,7 +2803,7 @@ export class Mirror<S extends SchemaType> {
         // Using this.state would include the ephemeral overlay and always diverge
         // when ephemeral patches are active.
         const base = this.replica.state;
-        const snapshot = this.readDocState(base);
+        const snapshot = this.readDocState(base, { registerContainers: false });
         // Ignore list items are stored in the doc, so readDocState returns them
         // from there, but like all Ignore values they are not compared.
         const excludeIgnoreItems = (
@@ -2969,9 +2969,12 @@ export class Mirror<S extends SchemaType> {
      * Ignore fields are preserved from the previous state at every depth
      * (they only exist in memory and are not backed by LoroDoc).
      */
-    private readDocState(previousState: InferType<S>): InferType<S> {
+    private readDocState(
+        previousState: InferType<S>,
+        options?: RootSnapshotOptions,
+    ): InferType<S> {
         const previous = previousState as Record<string, unknown>;
-        const snapshot = this.buildRootStateSnapshot(previous);
+        const snapshot = this.buildRootStateSnapshot(previous, options);
         // The snapshot leaves out some empty roots that the state shows.
         const declared =
             this.schema?.type === "schema" ? this.schema.definition : undefined;
@@ -3018,8 +3021,8 @@ export class Mirror<S extends SchemaType> {
      */
     private buildRootStateSnapshot(
         prevState?: Record<string, unknown>,
+        options: RootSnapshotOptions = { registerContainers: true },
     ): Record<string, unknown> {
-        const options: RootSnapshotOptions = { registerContainers: true };
         if (!this.schema || this.schema.type !== "schema") {
             // Fallback to previous normalization if no schema
             return toNormalizedJson(this.doc) as Record<string, unknown>;

@@ -59,7 +59,9 @@ it("preserves nested tree Ignore values while checking ordinary descendants", ()
         draft.tree[0].children[0].data.name = "after";
     });
     expect(child.data.get("name")).toBe("after");
-    expect(() => { mirror.checkStateConsistency(); }).not.toThrow();
+    expect(() => {
+        mirror.checkStateConsistency();
+    }).not.toThrow();
     mirror.dispose();
 });
 
@@ -111,5 +113,21 @@ it("takes Ignore list items from the doc when others change them", () => {
         s.meta.x = 2;
     });
     expect(mirror.getState().list).toEqual(["b", "c"]);
+    mirror.dispose();
+});
+
+it("does not register containers while checking consistency", () => {
+    const doc = new LoroDoc();
+    const cache = doc.getMap("meta").setContainer("cache", new LoroList());
+    doc.commit();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({ meta: schema.LoroMap({ cache: schema.Ignore() }) }),
+    });
+    cache.insertContainer(0, new LoroList());
+    doc.commit();
+    const before = mirror.getContainerIds();
+    mirror.checkStateConsistency();
+    expect(mirror.getContainerIds()).toEqual(before);
     mirror.dispose();
 });
