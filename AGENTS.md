@@ -53,6 +53,9 @@
 Consistency checks exclude Ignore values and their container identities at nested
 schema paths as well as roots; document changes to Ignore must not make later
 normal setState calls fail. Normal sibling values and identities remain checked.
+Ignore list items are the exception to memory-only: they are written to the doc.
+The check still excludes them, but rereading the state must take them from the
+doc, since list positions may have shifted.
 
 ### Doc synchronization invariants (`packages/core/src/core/doc-replica.ts`)
 

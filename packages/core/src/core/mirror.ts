@@ -423,32 +423,39 @@ function toCommitOptions(
     return Object.keys(meta).length > 0 ? meta : undefined;
 }
 
-/** Visit every map-like object in `value` along with the schema it follows. */
-function forEachMapWithSchema(
+type MapOrList = Record<string, unknown> | unknown[];
+
+/**
+ * Visit every map and list in `value` along with the schema it follows and
+ * whatever is at the same position in `counterpart`.
+ */
+function walkWithSchema(
     value: unknown,
     schema: SchemaType | undefined,
-    visit: (map: Record<string, unknown>, schema: SchemaType) => void,
+    visit: (node: MapOrList, schema: SchemaType, counterpart: unknown) => void,
+    counterpart?: unknown,
 ): void {
     if (!schema || !value || typeof value !== "object") return;
+    const other = (counterpart ?? {}) as Record<string, unknown>;
     if (isLoroTreeSchema(schema)) {
         if (!Array.isArray(value)) return;
-        for (const node of value as Record<string, unknown>[]) {
+        for (const [i, node] of (value as MirrorStateObject[]).entries()) {
             // Tree nodes wrap the schema-owned data in { id, data, children }.
-            forEachMapWithSchema(node.data, schema.nodeSchema, visit);
-            forEachMapWithSchema(node.children, schema, visit);
+            const otherNode = (other[i] ?? {}) as MirrorStateObject;
+            walkWithSchema(node.data, schema.nodeSchema, visit, otherNode.data);
+            walkWithSchema(node.children, schema, visit, otherNode.children);
         }
         return;
     }
-    if (Array.isArray(value)) {
-        value.forEach((item, i) => {
-            forEachMapWithSchema(item, getChildSchema(schema, i), visit);
-        });
-        return;
-    }
-    const map = value as Record<string, unknown>;
-    visit(map, schema);
-    for (const key of Object.keys(map)) {
-        forEachMapWithSchema(map[key], getChildSchema(schema, key), visit);
+    const node = value as Record<string, unknown>;
+    visit(value as MapOrList, schema, counterpart);
+    for (const key of Object.keys(node)) {
+        walkWithSchema(
+            node[key],
+            getChildSchema(schema, key),
+            visit,
+            other[key],
+        );
     }
 }
 
@@ -2797,6 +2804,21 @@ export class Mirror<S extends SchemaType> {
         // when ephemeral patches are active.
         const base = this.replica.state;
         const snapshot = this.readDocState(base);
+        // Ignore list items are stored in the doc, so readDocState returns them
+        // from there, but like all Ignore values they are not compared.
+        const excludeIgnoreItems = (
+            list: MapOrList,
+            schema: SchemaType,
+            other: unknown,
+        ) => {
+            if (!Array.isArray(list) || !Array.isArray(other)) return;
+            if (getChildSchema(schema)?.type !== "ignore") return;
+            const shared = Math.min(list.length, other.length);
+            for (let i = 0; i < shared; i++) list[i] = other[i];
+        };
+        if (this.hasNestedIgnoreFields) {
+            walkWithSchema(snapshot, this.schema, excludeIgnoreItems, base);
+        }
         // `$cid` is non-enumerable, so `deepEqual` cannot see it; compare the markers
         // separately to catch a tampered or stale container id in the state.
         const valuesDiverged = !deepEqual(base, snapshot);
@@ -2970,12 +2992,12 @@ export class Mirror<S extends SchemaType> {
      */
     private carryNestedIgnoreValues(from: unknown, to: unknown) {
         const previousById = new Map<unknown, Record<string, unknown>>();
-        forEachMapWithSchema(from, this.schema, (map) => {
-            previousById.set(map[CID_KEY], map);
+        walkWithSchema(from, this.schema, (map) => {
+            if (!Array.isArray(map)) previousById.set(map[CID_KEY], map);
         });
-        forEachMapWithSchema(to, this.schema, (map, schema) => {
+        walkWithSchema(to, this.schema, (map, schema) => {
             // The root has no container id; its own Ignore keys are kept above.
-            if (!map[CID_KEY]) return;
+            if (Array.isArray(map) || !map[CID_KEY]) return;
             const memory = previousById.get(map[CID_KEY]) ?? {};
             for (const key of new Set([
                 ...Object.keys(map),
