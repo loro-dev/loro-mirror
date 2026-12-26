@@ -167,19 +167,6 @@ export class EphemeralPatchManager {
     }
 
     /**
-     * Fast path for directly patching a single primitive field.
-     */
-    writeValue(
-        containerId: ContainerID,
-        key: string,
-        value: unknown,
-    ): EphemeralPatchDelta[] {
-        return this.writeChanges([
-            { kind: "set", container: containerId, key, value },
-        ]);
-    }
-
-    /**
      * Compose state by overlaying all ephemeral patches on top of base state.
      * Returns the base unchanged if no patches exist.
      */
@@ -269,9 +256,10 @@ export class EphemeralPatchManager {
     }
 
     /**
-     * Finalize: commit locally-written ephemeral values to LoroDoc.
-     * Only commits values that still match what we last wrote (not overwritten by remote).
-     * Returns true if any changes were committed.
+     * Finalize: write local ephemeral values to LoroDoc and drop their patches.
+     * Only writes values that still match what we last wrote (not overwritten by remote).
+     * Values for maps that have been deleted from the doc are dropped.
+     * The caller commits. Returns true if values were written to the doc.
      */
     finalize(doc: LoroDoc): boolean {
         if (this.localValues.size === 0) return false;
@@ -289,11 +277,15 @@ export class EphemeralPatchManager {
             if (!container || container.kind() !== "Map") continue;
             const map = container as LoroMap;
 
-            for (const [key, localValue] of Object.entries(localFields)) {
-                const ephemeralValue = currentPatch?.[key];
-                if (ephemeralValue === localValue) {
-                    map.set(key, localValue);
-                    hasChanges = true;
+            // Loro rejects writes to a deleted map, and there is nothing left to
+            // edit. Its patch is still cleaned up below.
+            if (!map.isDeleted()) {
+                for (const [key, localValue] of Object.entries(localFields)) {
+                    const ephemeralValue = currentPatch?.[key];
+                    if (ephemeralValue === localValue) {
+                        map.set(key, localValue);
+                        hasChanges = true;
+                    }
                 }
             }
 
@@ -316,10 +308,6 @@ export class EphemeralPatchManager {
                     this.store.set(containerId, remaining as EphemeralValue);
                 }
             }
-        }
-
-        if (hasChanges) {
-            doc.commit();
         }
 
         this.localValues.clear();

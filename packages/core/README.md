@@ -82,6 +82,7 @@ Trees are advanced usage; see Advanced: Trees at the end.
 - Methods:
     - getState(): Current state
     - setState(updater | partial, options?): Mutate a draft or return a new object. Runs synchronously so downstream logic can immediately read the latest state. When `ephemeralStore` is configured, eligible changes are automatically routed through EphemeralStore. See [Ephemeral Patches](#ephemeral-patches) below.
+        - If the doc has uncommitted operations, they are committed and mirrored first (notifying subscribers with source `LORO`), so the updater always sees the latest doc. Do not edit the doc inside the updater: if that changes the mirrored state, `setState` throws without writing.
         - options: `{ tags?: string | string[]; origin?: string; timestamp?: number; message?: string; finalizeTimeout?: number }` — tags surface in subscriber metadata; commit metadata is forwarded to the underlying Loro commit; `finalizeTimeout` controls the debounce delay before ephemeral values auto-commit.
     - finalizeEphemeralPatches(): Immediately commit pending ephemeral patches to LoroDoc (e.g. on `mouseup`).
     - subscribe((state, metadata) => void): Subscribe; returns unsubscribe
@@ -247,7 +248,7 @@ Ephemeral values are committed to LoroDoc when:
 1. The debounced `finalizeTimeout` expires (default: 50 000 ms). The timer resets on each `setState` call that produces ephemeral changes, so it only fires after the user stops updating.
 2. You call `finalizeEphemeralPatches()` manually (e.g. on `mouseup`).
 
-On finalize, only values that still match what **this peer** last wrote are committed. If a remote peer overwrote a value in the EphemeralStore, it is skipped to prevent stale writes.
+On finalize, only values that still match what **this peer** last wrote are committed. If a remote peer overwrote a value in the EphemeralStore, it is skipped to prevent stale writes. Values for maps that have since been deleted from the doc are dropped.
 
 ### Cross-peer compatibility
 

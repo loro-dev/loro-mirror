@@ -53,5 +53,29 @@
 Consistency checks exclude Ignore values and their container identities at nested
 schema paths as well as roots; document changes to Ignore must not make later
 normal setState calls fail. Normal sibling values and identities remain checked.
+Ignore list items are the exception to memory-only: they are written to the doc.
+The check still excludes them, but rereading the state must take them from the
+doc, since list positions may have shifted.
 
 Tree consistency comparison applies nodeSchema to each node.data and the tree schema to children; wrapper fields are not node data. Ignore projection must not suppress comparison of ordinary tree fields.
+
+### Doc synchronization invariants (`packages/core/src/core/doc-replica.ts`)
+
+`DocReplica` owns the doc-backed state. Other code edits the same doc, often
+without committing, and from inside listeners. When changing it or `Mirror`:
+
+- Write to and commit the doc only inside `replica.transact(tx => tx.write(...))`.
+  Compute what to write inside the same `transact`. Nothing enforces this for
+  code that holds `this.doc`; reading from `this.doc` is fine.
+- Never skip a doc event because Mirror is writing. Skip it only if the state's
+  version already includes it.
+- `doc.commit()` returning does not mean the event was delivered: inside a
+  listener Loro queues it.
+- Never commit an empty transaction; that discards the user's
+  `doc.setNextCommitOptions()`.
+- Loro resolves container paths against the live doc, uncommitted operations
+  included. Apply such paths to the state only inside `replica.view` or
+  `transact`, where both are at the same version.
+- `DocReplicaHost.onChange` runs mid-operation and must not call user code.
+- Rereading the state must return unchanged parts as the same objects
+  (`reuseUnchanged`) and must not modify the previous state.

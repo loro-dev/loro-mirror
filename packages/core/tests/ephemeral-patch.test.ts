@@ -211,8 +211,8 @@ describe("setState with ephemeral routing", () => {
     it("should not rebuild baseState for pure ephemeral updates", () => {
         const { mirror } = createSimpleSetup();
         const rebuildSpy = vi.spyOn(
-            mirror as unknown as { rebuildBaseState: () => unknown },
-            "rebuildBaseState",
+            mirror as unknown as { buildRootStateSnapshot: () => unknown },
+            "buildRootStateSnapshot",
         );
 
         mirror.setState(
@@ -563,8 +563,8 @@ describe("patchEphemeral fast path", () => {
         const { doc, mirror } = createSimpleSetup();
         const canvasCid = doc.getMap("canvas").id;
         const rebuildSpy = vi.spyOn(
-            mirror as unknown as { rebuildBaseState: () => unknown },
-            "rebuildBaseState",
+            mirror as unknown as { buildRootStateSnapshot: () => unknown },
+            "buildRootStateSnapshot",
         );
         const sources: UpdateSource[] = [];
 
