@@ -445,9 +445,7 @@ describe("random interleavings", () => {
                     row.set("id", `e${id++}`);
                     row.set("x", pick(9));
                 }
-                // Finalizing a patch on a deleted row throws, before and
-                // after synchronization was introduced; not covered here.
-                if (action === 3 && rows.length && mode === "doc")
+                if (action === 3 && rows.length)
                     rows.delete(pick(rows.length), 1);
                 if (action === 4) tree.createNode().data.set("x", pick(9));
                 if (action === 5) {
@@ -630,5 +628,69 @@ describe("ephemeral mode", () => {
         internal.patchEphemeral(second.id, "x", 20);
         expect(mirror.getState()).toEqual({ rows: [{ x: 20 }] });
         mirror.dispose();
+    });
+
+    describe("finalizing patches on maps deleted from the doc", () => {
+        const deletedSchema = schema({
+            rows: schema.LoroList(
+                schema.LoroMap({
+                    x: schema.Number(),
+                    child: schema.LoroMap({ y: schema.Number() }),
+                }),
+            ),
+            tree: schema.LoroTree(schema.LoroMap({ x: schema.Number() })),
+        });
+
+        function setupDeleted() {
+            const doc = new LoroDoc();
+            const rows = doc.getList("rows");
+            for (const x of [1, 2]) {
+                const row = rows.insertContainer(rows.length, new LoroMap());
+                row.set("x", x);
+                row.setContainer("child", new LoroMap()).set("y", x);
+            }
+            const node = doc.getTree("tree").createNode();
+            node.data.set("x", 1);
+            doc.commit();
+            const store = new EphemeralStore(30_000);
+            const mirror = new Mirror({
+                doc,
+                schema: deletedSchema,
+                ephemeralStore: store,
+            });
+            mirror.setState((s) => {
+                for (const row of s.rows) {
+                    row.x += 10;
+                    row.child.y += 10;
+                }
+                s.tree[0].data.x = 11;
+            });
+            const deleteExternally = () => {
+                rows.delete(0, 1);
+                doc.getTree("tree").delete(node.id);
+            };
+            return { doc, store, mirror, deleteExternally };
+        }
+
+        it.each([
+            ["uncommitted", false],
+            ["committed", true],
+        ])("drops them and commits the rest (%s delete)", (_name, commit) => {
+            const { doc, store, mirror, deleteExternally } = setupDeleted();
+            deleteExternally();
+            if (commit) doc.commit();
+            mirror.finalizeEphemeralPatches();
+
+            const rows = [{ x: 12, child: { y: 12 } }];
+            expect(doc.toJSON()).toEqual({ rows, tree: [] });
+            expect(mirror.getState()).toEqual({ rows, tree: [] });
+            expect(store.getAllStates()).toEqual({});
+
+            // Nothing is left over for a later finalize to trip on.
+            const version = doc.frontiers();
+            mirror.finalizeEphemeralPatches();
+            expect(doc.frontiers()).toEqual(version);
+            mirror.dispose();
+        });
     });
 });

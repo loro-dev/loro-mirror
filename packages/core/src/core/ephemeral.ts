@@ -271,6 +271,7 @@ export class EphemeralPatchManager {
     /**
      * Finalize: commit locally-written ephemeral values to LoroDoc.
      * Only commits values that still match what we last wrote (not overwritten by remote).
+     * Values for maps that have been deleted from the doc are dropped.
      * `commit` is called at most once, after all values have been written.
      * Returns true if there were values to commit.
      */
@@ -295,11 +296,15 @@ export class EphemeralPatchManager {
             if (!container || container.kind() !== "Map") continue;
             const map = container as LoroMap;
 
-            for (const [key, localValue] of Object.entries(localFields)) {
-                const ephemeralValue = currentPatch?.[key];
-                if (ephemeralValue === localValue) {
-                    map.set(key, localValue);
-                    hasChanges = true;
+            // Loro rejects writes to a deleted map, and there is nothing left to
+            // edit. Its patch is still cleaned up below.
+            if (!map.isDeleted()) {
+                for (const [key, localValue] of Object.entries(localFields)) {
+                    const ephemeralValue = currentPatch?.[key];
+                    if (ephemeralValue === localValue) {
+                        map.set(key, localValue);
+                        hasChanges = true;
+                    }
                 }
             }
 

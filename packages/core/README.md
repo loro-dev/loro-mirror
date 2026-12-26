@@ -248,7 +248,7 @@ Ephemeral values are committed to LoroDoc when:
 1. The debounced `finalizeTimeout` expires (default: 50 000 ms). The timer resets on each `setState` call that produces ephemeral changes, so it only fires after the user stops updating.
 2. You call `finalizeEphemeralPatches()` manually (e.g. on `mouseup`).
 
-On finalize, only values that still match what **this peer** last wrote are committed. If a remote peer overwrote a value in the EphemeralStore, it is skipped to prevent stale writes.
+On finalize, only values that still match what **this peer** last wrote are committed. If a remote peer overwrote a value in the EphemeralStore, it is skipped to prevent stale writes. Values for maps that have since been deleted from the doc are dropped.
 
 ### Cross-peer compatibility
 
