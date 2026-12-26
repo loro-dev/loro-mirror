@@ -29,9 +29,12 @@ function findDivergence(
     if (a === b || slot.isIgnored) return undefined;
     const isComparable =
         (Array.isArray(a) && Array.isArray(b)) || (isObject(a) && isObject(b));
-    if (!isComparable || hasTransform(slot.schema)) {
-        return deepEqual(a, b) ? undefined : path;
+    if (hasTransform(slot.schema)) {
+        // Values such as a URL have nothing to compare, but what is stored for them has.
+        const [storedA, storedB] = [a, b].map((x) => slot.store(x).value);
+        return deepEqual(storedA, storedB) ? undefined : path;
     }
+    if (!isComparable) return deepEqual(a, b) ? undefined : path;
     if (getMember(a, CID_KEY) !== getMember(b, CID_KEY)) {
         return [...path, CID_KEY];
     }

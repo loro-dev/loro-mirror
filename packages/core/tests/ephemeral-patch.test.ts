@@ -1122,4 +1122,65 @@ describe("ephemeral values in special places", () => {
         mirror.setState({ canvas: { x: 1 } });
         return { doc, eph, mirror };
     }
+
+    it("does not store values of others when an item is stored again", () => {
+        const doc = new LoroDoc();
+        const eph = new EphemeralStore();
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: eph,
+            schema: schema({
+                list: schema.LoroList(
+                    schema.LoroMap({
+                        id: schema.String(),
+                        x: schema.Number(),
+                        in: schema.LoroMap({ y: schema.Number() }),
+                    }),
+                    (item) => item.id,
+                ),
+            }),
+        });
+        const ids = ["a", "b", "c"];
+        mirror.setState({
+            list: ids.map((id) => ({ id, x: 1, in: { y: 1 } })),
+        });
+        const remote = new EphemeralStore();
+        for (const { $cid, in: inner } of mirror.getState().list) {
+            remote.set($cid, { x: 11 });
+            remote.set(inner.$cid, { y: 11 });
+        }
+        eph.apply(remote.encodeAll());
+        expect(mirror.getState().list[0]).toMatchObject({ x: 11 });
+        mirror.setState((s) => {
+            s.list.reverse();
+            s.list[0].in.y = 5;
+        });
+        expect(doc.toJSON().list).toEqual([
+            { id: "c", x: 1, in: { y: 5 } },
+            { id: "b", x: 1, in: { y: 1 } },
+            { id: "a", x: 1, in: { y: 1 } },
+        ]);
+    });
+
+    it("stores its own values when an item is stored again", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            ephemeralStore: new EphemeralStore(),
+            schema: schema({
+                list: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+            }),
+        });
+        mirror.setState({ list: [{ x: 1 }, { x: 2 }] });
+        mirror.setState((s) => {
+            for (const item of s.list) item.x += 10;
+        });
+        mirror.setState((s) => {
+            s.list.reverse();
+        });
+        const shown = [{ x: 12 }, { x: 11 }];
+        expect(mirror.getState().list).toEqual(shown);
+        mirror.finalizeEphemeralPatches();
+        expect(doc.toJSON().list).toEqual(shown);
+    });
 });

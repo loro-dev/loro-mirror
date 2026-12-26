@@ -2,7 +2,7 @@ import {
     isContainer,
     LoroDoc,
     type LoroList,
-    type LoroMap,
+    LoroMap,
     LoroText,
 } from "loro-crdt";
 import { describe, expect, it, vi } from "vitest";
@@ -152,5 +152,26 @@ describe("where values are stored", () => {
         expect(doc.getMap("root").toJSON()).toEqual({ x: 1 });
         expect(doc.getList("root").toJSON()).toEqual(["item"]);
         mirror.checkStateConsistency();
+    });
+
+    it("ignores a root of a similar type with the same name, and all below it", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: schema({
+                r: schema.LoroList(schema.LoroMap({ x: schema.Number() })),
+            }),
+        });
+        mirror.setState({ r: [{ x: 3 }] });
+        const peer = new LoroDoc();
+        const other = peer
+            .getMovableList("r")
+            .insertContainer(0, new LoroMap());
+        peer.commit();
+        doc.import(peer.export({ mode: "update" }));
+        other.set("x", 8);
+        peer.commit();
+        doc.import(peer.export({ mode: "update" }));
+        expect(mirror.getState()).toEqual({ r: [{ x: 3 }] });
     });
 });

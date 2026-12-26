@@ -17,6 +17,7 @@ import { childrenOf, matchTreeNodes, type TreeNodeInput } from "./tree-plan.js";
 import {
     containerIdToContainerType,
     defineCidProperty,
+    getCid,
     getOwn,
     isObject,
 } from "./utils.js";
@@ -97,7 +98,9 @@ export function bindContainerIds<T>(
             const childSlot = slot.child(key);
             if (childSlot.isIgnored) continue;
             let bound: unknown;
-            if (Array.isArray(child) && !child.some(isBindable)) {
+            if (child instanceof Uint8Array) {
+                bound = new Uint8Array(child);
+            } else if (Array.isArray(child) && !child.some(isBindable)) {
                 // Nothing in it has an id, so do not look for its container.
                 bound = [...(child as unknown[])];
             } else {
@@ -118,7 +121,7 @@ export function bindContainerIds<T>(
         slot: Slot,
     ): unknown {
         if (!isObject(value)) return value;
-        const known = isObject(old) && old[CID_KEY] === id ? old : undefined;
+        const known = isObject(old) && getCid(old) === id ? old : undefined;
         if (value === known) return value;
         // Most maps hold no containers, so do not get the map up front.
         let map: LoroMap | undefined;
@@ -144,6 +147,7 @@ export function bindContainerIds<T>(
         if (!Array.isArray(value)) return value;
         const itemSlot = slot.child();
         const result: unknown[] = [...value];
+        // Like all Ignore values, these stay what the caller passed.
         if (itemSlot.isIgnored) return result;
         const oldItems: unknown[] = Array.isArray(old) ? old : [];
         const { start, newEnd: end } = findChangedRange(oldItems, value);
@@ -162,10 +166,14 @@ export function bindContainerIds<T>(
         for (let i = start; i < end; i++) {
             const item: unknown = value[i];
             if (!isBindable(item)) continue;
+            if (item instanceof Uint8Array) {
+                result[i] = new Uint8Array(item);
+                continue;
+            }
             const id = idAt(i);
             if (typeof id !== "string" || !isContainerId(id)) continue;
             // An object of the old state with the right id is right as a whole.
-            if (cidOf(item) === id && known.has(item)) continue;
+            if (getCid(item) === id && known.has(item)) continue;
             let bound: unknown;
             if (containerIdToContainerType(id) === "Map") {
                 bound = bindMap(id, item, undefined, itemSlot);
@@ -247,10 +255,6 @@ export function bindContainerIds<T>(
 
 function isBindable(item: unknown): boolean {
     return !!item && typeof item === "object";
-}
-
-function cidOf(item: unknown): unknown {
-    return isObject(item) ? item[CID_KEY] : undefined;
 }
 
 /**

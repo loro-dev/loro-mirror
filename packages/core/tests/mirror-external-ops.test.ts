@@ -63,6 +63,13 @@ function expectBoth(
     mirror.checkStateConsistency();
 }
 
+const broken = schema.Number().transform({
+    decode: (n: number) => n,
+    encode: () => {
+        throw new Error("write failed");
+    },
+});
+
 describe("external doc operations around setState", () => {
     it("bases the updater, and later edits, on pending external operations", () => {
         const { doc, mirror, items } = setup();
@@ -89,12 +96,7 @@ describe("external doc operations around setState", () => {
                 items: schema.LoroList(schema.String()),
                 rows: schema.LoroList(
                     schema.LoroMap({
-                        x: schema.Number().transform({
-                            decode: (n: number) => n,
-                            encode: () => {
-                                throw new Error("write failed");
-                            },
-                        }),
+                        x: broken,
                     }),
                 ),
             }),
@@ -719,4 +721,34 @@ describe("ephemeral mode", () => {
         expect(store.getAllStates()).toEqual({});
         mirror.dispose();
     });
+
+    it.each([true, false])(
+        "undoes only its own part if a listener edits the doc meanwhile (commit: %s)",
+        (commits) => {
+            const doc = createDoc();
+            const mirror = new Mirror({
+                doc,
+                schema: schema({
+                    items: schema.LoroList(schema.String()),
+                    failing: schema.LoroList(schema.LoroMap({ x: broken })),
+                }),
+            });
+            let isFirst = true;
+            doc.subscribe(() => {
+                if (!isFirst) return;
+                isFirst = false;
+                doc.getList("items").insert(0, "external");
+                if (commits) doc.commit();
+            });
+            expect(() => {
+                mirror.setState((s) => {
+                    s.items.push("c");
+                    s.failing.push({ x: 1 });
+                });
+            }).toThrow("write failed");
+            const items = ["external", "a", "b"];
+            expect(doc.toJSON()).toMatchObject({ items, failing: [] });
+            expect(mirror.getState()).toEqual({ items, failing: [] });
+        },
+    );
 });

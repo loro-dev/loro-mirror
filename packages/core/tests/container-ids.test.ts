@@ -181,3 +181,29 @@ function cidsIn(value: unknown): unknown {
         ),
     };
 }
+
+it("the state does not share objects with the caller", () => {
+    const doc = new LoroDoc();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            title: schema.LoroText(),
+            any: schema.LoroMapRecord(schema.Any()),
+            list: schema.LoroList(schema.Any()),
+        }),
+    });
+    const bytes = () => new Uint8Array([1, 2]);
+    const given = {
+        title: "doc",
+        any: { bytes: bytes(), nested: { list: [bytes()] } },
+        list: [bytes(), [1]],
+    };
+    const expected = structuredClone(given);
+    mirror.setState(() => given as never);
+    given.title = "changed";
+    given.any.bytes[0] = 9;
+    given.any.nested.list[0][0] = 9;
+    (given.list[0] as Uint8Array)[0] = 9;
+    expect(mirror.getState()).toEqual(expected);
+    expect(doc.toJSON()).toEqual(expected);
+});

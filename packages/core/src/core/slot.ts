@@ -1,16 +1,19 @@
-import type { ContainerType } from "loro-crdt";
+import type { ContainerID, ContainerType, LoroDoc } from "loro-crdt";
 import type { InferContainerOptions, SchemaType } from "../schema/index.js";
 import {
     getDefaultValue,
     schemaContainsIgnoreField,
 } from "../schema/validators.js";
-import { getChildSchema } from "../schema/resolver.js";
+import { getChildSchema, schemaContains } from "../schema/resolver.js";
 import {
     applyDecode,
     applyEncode,
+    containerIdToContainerType,
+    getOwn,
     hasTransform,
     isObject,
     isReservedKey,
+    valuesEqual,
 } from "./utils.js";
 
 /** How to store a value: as it is, or in a new container that `slot` describes. */
@@ -33,6 +36,7 @@ export class Slot {
     private treeNode?: Slot;
     private containsIgnored?: boolean;
     private containsMaps?: boolean;
+    private containsTransforms?: boolean;
 
     constructor(
         readonly schema: SchemaType | undefined,
@@ -87,7 +91,39 @@ export class Slot {
 
     /** Whether the schema has maps here or below, whose fields may have defaults. */
     get hasMaps(): boolean {
-        return (this.containsMaps ??= containsMaps(this.schema));
+        return (this.containsMaps ??= schemaContains(this.schema, ({ type }) =>
+            ["schema", "loro-map", "loro-tree"].includes(type),
+        ));
+    }
+
+    /** Whether the schema has transforms here or below. */
+    get hasTransforms(): boolean {
+        return (this.containsTransforms ??= schemaContains(
+            this.schema,
+            hasTransform,
+        ));
+    }
+
+    /**
+     * Whether two values of the state are the same here. Only a transform knows how to
+     * compare its values: a URL, for example, has no fields that could differ.
+     */
+    isEqual(a: unknown, b: unknown): boolean {
+        if (hasTransform(this.schema) || !this.hasTransforms) {
+            return valuesEqual(this.schema, a, b, "deep-equality");
+        }
+        if (a === b) return true;
+        const areLists = Array.isArray(a) && Array.isArray(b);
+        if (!areLists && !(isObject(a) && isObject(b))) return false;
+        const keys = Object.keys(a);
+        return (
+            keys.length === Object.keys(b).length &&
+            keys.every(
+                (key) =>
+                    Object.hasOwn(b, key) &&
+                    this.member(key).isEqual(getOwn(a, key), getOwn(b, key)),
+            )
+        );
     }
 
     /** How to store `value`, which must not be undefined, here. */
@@ -222,12 +258,10 @@ class TreeNodeSlot extends Slot {
     override get hasMaps(): boolean {
         return true;
     }
-}
 
-function containsMaps(schema: SchemaType | undefined): boolean {
-    if (!schema) return false;
-    if (["schema", "loro-map", "loro-tree"].includes(schema.type)) return true;
-    return containsMaps(getChildSchema(schema));
+    override get hasTransforms(): boolean {
+        return this.tree.hasTransforms;
+    }
 }
 
 /** Whether a container of this type can represent `value`. */
@@ -244,4 +278,25 @@ export function canHold(type: ContainerType, value: unknown): boolean {
         default:
             return false;
     }
+}
+
+/**
+ * The type of the root `key`, which has or gets `value`. Undefined if a root cannot have
+ * it. Without a schema, the value alone does not tell a list from a movable list or a
+ * tree, but the doc does if it has the root.
+ */
+export function getRootType(
+    doc: LoroDoc,
+    key: string,
+    value: unknown,
+    slot: Slot,
+): ContainerType | undefined {
+    const declared = slot.schema?.getContainerType();
+    if (declared) return declared;
+    const id = getOwn(doc.getShallowValue(), key) as ContainerID | undefined;
+    if (id) return containerIdToContainerType(id);
+    // Roots can only be containers, so a string can only be a text.
+    if (typeof value === "string") return "Text";
+    const isContent = Array.isArray(value) || isObject(value);
+    return isContent ? slot.store(value).type : undefined;
 }

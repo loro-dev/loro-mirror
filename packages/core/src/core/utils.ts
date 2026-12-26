@@ -124,6 +124,18 @@ export function defineCidProperty(target: unknown, cid: ContainerID) {
     Object.defineProperty(target, CID_KEY, { value: cid });
 }
 
+/**
+ * The id of the container that a map of the state is in. A plain value of the doc may have
+ * a field `$cid` too, but that one is enumerable, and says nothing about where it is.
+ */
+export function getCid(map: unknown): ContainerID | undefined {
+    return isObject(map) &&
+        Object.hasOwn(map, CID_KEY) &&
+        !Object.prototype.propertyIsEnumerable.call(map, CID_KEY)
+        ? (map[CID_KEY] as ContainerID)
+        : undefined;
+}
+
 /** Whether a value has the shape of a map. */
 export function isObject(value: unknown): value is Record<string, unknown> {
     return (

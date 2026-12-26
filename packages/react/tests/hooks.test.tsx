@@ -117,6 +117,25 @@ describe("useLoroValue", () => {
         }
         expect(render(<View />).container.textContent).toBe("5");
     });
+
+    it("sees a change made while a new selector is rendered", () => {
+        const { store } = createStore();
+        const { result, rerender } = renderHook(
+            ({ index }) => {
+                const text = useLoroValue(store, (s) => s.todos[index].text);
+                React.useLayoutEffect(() => {
+                    if (index === 0) return;
+                    store.setState((s) => {
+                        s.todos[index].text = "changed";
+                    });
+                }, [index]);
+                return text;
+            },
+            { initialProps: { index: 0 } },
+        );
+        rerender({ index: 1 });
+        expect(result.current).toBe("changed");
+    });
 });
 
 describe("setState of the hooks", () => {

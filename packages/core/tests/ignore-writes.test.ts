@@ -117,4 +117,38 @@ describe("schema.Ignore() in new containers", () => {
         expect(before.movable.map((it) => it.memo)).toEqual(["a", "b", "c"]);
         mirror.checkStateConsistency();
     });
+
+    it.each([false, true])(
+        "keeps equal and missing values with their items (ephemeral: %s)",
+        (ephemeral) => {
+            const mirror = new Mirror({
+                doc: new LoroDoc(),
+                schema: stateSchema,
+                ephemeralStore: ephemeral ? new EphemeralStore() : undefined,
+            });
+            for (const memos of [{ a: memo, b: memo }, { a: memo }]) {
+                const list = ["a", "b"].map((name) => ({
+                    name,
+                    ...(name in memos && { memo }),
+                }));
+                mirror.setState({ list } as never);
+                mirror.setState((s) => {
+                    s.list.reverse();
+                });
+                expect(mirror.getState().list).toEqual([...list].reverse());
+            }
+        },
+    );
+
+    it("keeps values of the same name at the root and in a map apart", () => {
+        const mirror = new Mirror({
+            doc: new LoroDoc(),
+            schema: schema({
+                m: schema.LoroMap({ ui: schema.Ignore() }),
+                ui: schema.Ignore(),
+            }),
+            initialState: { m: { ui: "child" }, ui: "root" } as never,
+        });
+        expect(mirror.getState().ui).toBe("root");
+    });
 });

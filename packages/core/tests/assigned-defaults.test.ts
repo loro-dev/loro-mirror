@@ -246,3 +246,92 @@ describe("a draft of a state with defaults", () => {
         expect(mirror.getState().settings.size).toBe(4);
     });
 });
+
+describe("editing a nested map that only exists as a default", () => {
+    const nested = schema.LoroMap({
+        x: schema.Number(),
+        y: schema.Number(),
+        list: schema.LoroList(schema.Number()),
+        deep: schema.LoroMap({ on: schema.Boolean(), off: schema.Boolean() }),
+        ui: schema.Ignore(),
+    });
+    const outer = schema({
+        m: schema.LoroMap({ a: nested }, { mergeableMapChildContainers: true }),
+    });
+    type Nested = InferType<typeof nested>;
+
+    it.each<[string, (a: Nested) => void, object]>([
+        ["a value", (a) => void (a.x = 1), { m: { a: { x: 1 } } }],
+        ["a default", (a) => void (a.y = 0), { m: { a: { y: 0 } } }],
+        ["a list", (a) => void a.list.push(1), { m: { a: { list: [1] } } }],
+        [
+            "a deeper map",
+            (a) => void (a.deep.on = true),
+            { m: { a: { deep: { on: true } } } },
+        ],
+        [
+            "a deeper default",
+            (a) => void (a.deep.on = false),
+            { m: { a: { deep: { on: false } } } },
+        ],
+        ["an Ignore value", (a) => void (a.ui = "hover"), { m: {} }],
+        ["nothing", (a) => void a.deep.on, { m: {} }],
+    ])("only writes %s", (_name, edit, written) => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({
+            doc,
+            schema: outer,
+            checkStateConsistency: true,
+        });
+        mirror.setState((s) => {
+            edit(s.m.a as Nested);
+        });
+        expect(doc.toJSON()).toEqual(written);
+        const shown = structuredClone(mirror.getState().m.a) as Nested;
+        const expected = structuredClone(
+            new Mirror({ doc: new LoroDoc(), schema: outer }).getState().m.a,
+        ) as Nested;
+        edit(expected);
+        expect(shown).toEqual(expected);
+    });
+
+    it("writes all of an object that is assigned", () => {
+        const doc = new LoroDoc();
+        const mirror = new Mirror({ doc, schema: outer });
+        mirror.setState((s) => {
+            s.m.a = { x: 1, y: 0 } as Nested;
+        });
+        expect(doc.toJSON()).toEqual({ m: { a: { x: 1, y: 0 } } });
+    });
+
+    it("does not overwrite what a peer sets concurrently", () => {
+        const [a, b] = [new LoroDoc(), new LoroDoc()];
+        a.setPeerId(1);
+        b.setPeerId(2);
+        const mirrorA = new Mirror({ doc: a, schema: outer });
+        const mirrorB = new Mirror({ doc: b, schema: outer });
+        mirrorA.setState((s) => {
+            s.m.a.x = 1;
+        });
+        mirrorB.setState((s) => {
+            s.m.a.y = 2;
+        });
+        a.import(b.export({ mode: "update" }));
+        b.import(a.export({ mode: "update" }));
+        expect(mirrorA.getState().m.a).toMatchObject({ x: 1, y: 2 });
+        expect(mirrorB.getState().m.a).toMatchObject({ x: 1, y: 2 });
+    });
+
+    it("keeps an Ignore value when a peer creates the map", () => {
+        const [a, b] = [new LoroDoc(), new LoroDoc()];
+        const mirrorA = new Mirror({ doc: a, schema: outer });
+        mirrorA.setState((s) => {
+            s.m.a.ui = "hover";
+        });
+        new Mirror({ doc: b, schema: outer }).setState((s) => {
+            s.m.a.y = 2;
+        });
+        a.import(b.export({ mode: "update" }));
+        expect(mirrorA.getState().m.a).toMatchObject({ y: 2, ui: "hover" });
+    });
+});

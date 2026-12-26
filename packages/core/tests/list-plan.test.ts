@@ -27,6 +27,18 @@ function apply(plan: ListPlan, oldItems: unknown[], newItems: unknown[]) {
     return list;
 }
 
+/** By trying everything, to have something independent to compare with. */
+function longestCommonSubsequence(a: string[], b: string[]): number {
+    if (a.length === 0 || b.length === 0) return 0;
+    if (a[0] === b[0]) {
+        return 1 + longestCommonSubsequence(a.slice(1), b.slice(1));
+    }
+    return Math.max(
+        longestCommonSubsequence(a.slice(1), b),
+        longestCommonSubsequence(a, b.slice(1)),
+    );
+}
+
 describe("planList", () => {
     const lists = allLists(["a", "b", "c"], 4);
     const selectors = {
@@ -86,5 +98,35 @@ describe("planList", () => {
             insertions: [],
             updates: [{ oldIndex: 1, newIndex: 0 }],
         });
+    });
+
+    it("changes as little as possible if ids are unique", () => {
+        const unique = allLists(["a", "b", "c", "d", "e"], 4).filter(
+            (list) => new Set(list).size === list.length,
+        );
+        for (const oldItems of unique) {
+            for (const newItems of unique) {
+                const shared = oldItems.filter((x) => newItems.includes(x));
+                const inOrder = longestCommonSubsequence(oldItems, newItems);
+                for (const canMove of [true, false]) {
+                    const plan = planList(oldItems, newItems, {
+                        canMove,
+                        idSelector: (item) => item as string,
+                    });
+                    const kept = canMove ? shared.length : inOrder;
+                    expect([
+                        plan.deletions.length,
+                        plan.insertions.length,
+                        plan.moves.length,
+                        plan.updates.length,
+                    ]).toEqual([
+                        oldItems.length - kept,
+                        newItems.length - kept,
+                        kept - inOrder,
+                        0,
+                    ]);
+                }
+            }
+        }
     });
 });

@@ -83,9 +83,8 @@ cannot be applied to the state as it is.
 
 ### Invariants of the core
 
-Types enforce some rules: a `Change` can only be made with a `Stored`, which only a
-`Slot` gives out, and `DocTransaction` only exists within `transact`. They cannot
-enforce these:
+Types help with some rules: a `Change` needs a `Stored`, which `Slot.store` makes, and
+`DocTransaction` only exists within `transact`. They cannot enforce these:
 
 **Writing**
 
@@ -94,7 +93,8 @@ enforce these:
   this for code that holds `this.doc`; reading from `this.doc` is fine.
 - Never commit an empty transaction; that discards the user's
   `doc.setNextCommitOptions()`.
-- An `edit` that throws must leave no operations behind: `write` undoes them.
+- An `edit` that throws must leave no operations behind: `write` undoes them. An inverse
+  only fits the version it was made for, and listeners may have added to the doc.
 - Ask the `Slot` how to store or read a value. Do not look at `schema.type` or the infer
   options to decide that elsewhere, or a value will be stored in one way when it is set
   and in another when it is inserted.
@@ -108,6 +108,9 @@ enforce these:
 - A mergeable container that is created again has its old content. So compare with what is
   in it, never assume that it is empty.
 
+- Never write an ephemeral value of another peer to the doc. The state that `setState`
+  works on shows them, so a map that is stored again needs `EphemeralPatches.uncover`.
+
 **Reading and events**
 
 - Never skip a doc event because Mirror is writing. Skip it only if the state's
@@ -117,6 +120,8 @@ enforce these:
 - Loro resolves container paths against the live doc, uncommitted operations
   included. Apply such paths to the state only inside `replica.view` or
   `transact`, where both are at the same version.
+- A doc may have several roots with the same name but other types, and the paths of
+  events do not tell them apart. Go by the container id.
 - `DocReplicaHost.onChange` runs mid-operation and must not call user code.
 - Peers can write any key and any value. Skip `isReservedKey` keys wherever a map is
   read or an event path is followed, and look up keys with `getOwn`, never with `in` or
@@ -142,9 +147,10 @@ enforce these:
 - The state shows schema defaults for required fields the doc lacks (`Slot.getDefault`).
   Every way a map enters the state must add them with `addDefaults`: reading, events and
   `bindContainerIds`. Never write them to the doc unless the user assigns an object to a
-  map that is empty there, or assigns the field in a draft. Immer does not report the
-  latter if the value is equal, so `draft.ts` wraps the draft. Its wrappers must behave
-  like the draft itself.
+  map that is empty there, or assigns the field in a draft. A map that is created because
+  the updater edited its default in place only gets the edited fields: with mergeable
+  containers, others would overwrite what a peer sets concurrently. The new state does not
+  tell all this, so `draft.ts` wraps the draft. Its wrappers must behave like the draft.
 - In the state, a tree node is `{ id, data, children }`; in a doc path its id stands for
   its data. Use `Slot.member` to descend in the state and `Slot.child`/`at` for the doc.
 

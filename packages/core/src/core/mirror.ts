@@ -23,7 +23,7 @@ import { diffState } from "./diff.js";
 import { emptyLike, listContainers, readState } from "./doc-reader.js";
 import { DocReplica } from "./doc-replica.js";
 import { writeChanges } from "./doc-writer.js";
-import { type AssignedFields, runUpdater } from "./draft.js";
+import { type DraftUsage, runUpdater } from "./draft.js";
 import {
     type EphemeralChange,
     EphemeralPatches,
@@ -418,10 +418,12 @@ export class Mirror<S extends SchemaType> {
         if (this.isBusy()) return;
 
         this.replica.transact((tx) => {
-            const { next, assigned } = this.computeNextState(updater);
-            const docChanges: Change[] = [];
+            const { next, usage } = this.computeNextState(updater);
+            const { ephemeral } = this;
+            let docChanges: readonly Change[] = [];
             const ephemeralChanges: EphemeralChange[] = [];
             tx.write(() => {
+                const others: Change[] = [];
                 // Compare with the state that the caller saw, so that ephemeral
                 // values of others are not taken for changes.
                 for (const change of diffState(
@@ -429,14 +431,17 @@ export class Mirror<S extends SchemaType> {
                     this.state,
                     next,
                     this.root,
-                    assigned,
+                    usage,
                 )) {
-                    if (this.ephemeral?.accepts(change)) {
+                    if (ephemeral?.accepts(change)) {
                         ephemeralChanges.push(change);
                     } else {
-                        docChanges.push(change);
+                        others.push(change);
                     }
                 }
+                const { state } = this.replica;
+                docChanges =
+                    ephemeral?.uncover(others, this.state, state) ?? others;
                 writeChanges(this.doc, docChanges);
                 return this.getWrittenState(next);
             }, toCommitOptions(options));
@@ -526,10 +531,10 @@ export class Mirror<S extends SchemaType> {
     /** Compute the state a `setState` call asks for, and check that it is valid. */
     private computeNextState(updater: Updater<S>): {
         next: State<S>;
-        assigned?: AssignedFields;
+        usage?: DraftUsage;
     } {
         const { state, options, root } = this;
-        const result: { next: State<S>; assigned?: AssignedFields } =
+        const result: { next: State<S>; usage?: DraftUsage } =
             typeof updater === "function"
                 ? runUpdater(
                       state,
@@ -538,7 +543,7 @@ export class Mirror<S extends SchemaType> {
                       this.doc,
                   )
                 : { next: { ...state, ...updater } as State<S> };
-        const { next, assigned } = result;
+        const { next, usage } = result;
 
         if (options.schema && options.validateUpdates !== false) {
             const { errors } = validate(options.schema, next, state, {
@@ -552,7 +557,7 @@ export class Mirror<S extends SchemaType> {
         }
         // Loro only rejects these once part of the update has been written.
         assertStorable(next, state, root);
-        return { next: this.emptyRemovedRoots(next), assigned };
+        return { next: this.emptyRemovedRoots(next), usage };
     }
 
     /** Roots of a LoroDoc always exist, so removing one means to empty it. */
@@ -627,7 +632,7 @@ export class Mirror<S extends SchemaType> {
     private writeEphemeral(
         changes: EphemeralChange[],
         finalizeTimeout: number | undefined,
-        docChanges: Change[] = [],
+        docChanges: readonly Change[] = [],
     ): boolean {
         const { ephemeral } = this;
         if (!ephemeral) return false;

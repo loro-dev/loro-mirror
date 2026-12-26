@@ -398,6 +398,36 @@ describe("events of the doc", () => {
 
         mirror.dispose();
     });
+
+    it("copies only what is on the way to a change in a tree", () => {
+        const doc = new LoroDoc();
+        const tree = doc.getTree("tree");
+        const parent = tree.createNode();
+        const child = parent.createNode();
+        child.createNode();
+        child.data.set("x", 1);
+        doc.commit();
+        const mirror = new Mirror({ doc });
+        type Node = { data: object; children: Node[] };
+        const nodes = () => (mirror.getState() as { tree: Node[] }).tree;
+
+        const before = nodes();
+        child.data.set("x", 2);
+        doc.commit();
+        const edited = nodes();
+        expect(edited[0].children[0].data).toEqual({ x: 2 });
+        expect(edited[0].data).toBe(before[0].data);
+        expect(edited[0].children[0].children).toBe(
+            before[0].children[0].children,
+        );
+
+        child.createNode();
+        doc.commit();
+        const extended = nodes();
+        expect(extended[0].children[0].children).toHaveLength(2);
+        expect(extended[0].children[0].data).toBe(edited[0].children[0].data);
+        expect(before[0].children[0].children).toHaveLength(1);
+    });
 });
 
 function normalize(i: unknown): Record<string, unknown> {

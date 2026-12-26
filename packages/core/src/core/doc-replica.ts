@@ -165,11 +165,22 @@ export class DocReplica<T> {
         const before = this.current;
         this.ownVersion = failed;
         this.commit();
+        const { doc } = this;
         // Not `revertTo(start)`: that would also revert what listeners of the
         // commit added.
-        this.doc.applyDiff(this.doc.diff(failed, start));
-        this.ownVersion = this.doc.frontiers();
-        this.commit();
+        if (sameVersion(doc.frontiers(), failed)) {
+            doc.applyDiff(doc.diff(failed, start));
+            this.ownVersion = doc.frontiers();
+            this.commit();
+        } else {
+            // The inverse only fits `failed`, so make it there and let Loro merge
+            // it with what listeners added.
+            this.commit();
+            const fork = doc.forkAt(failed);
+            fork.applyDiff(fork.diff(failed, start));
+            fork.commit();
+            doc.import(fork.export({ mode: "update", from: doc.version() }));
+        }
         this.catchUp();
         // The contents are as before, so go back to the same objects.
         this.advance(this.host.read(before) ?? before);

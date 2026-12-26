@@ -57,3 +57,25 @@ export function getChildSchema(
             return undefined;
     }
 }
+
+/** Whether `test` holds for a schema or any that it contains. It may contain itself. */
+export function schemaContains(
+    schema: SchemaType | undefined,
+    test: (schema: SchemaType) => boolean,
+): boolean {
+    const visited = new Set<SchemaType>();
+    const walk = (schema: SchemaType | undefined): boolean => {
+        if (!schema || visited.has(schema)) return false;
+        visited.add(schema);
+        if (test(schema)) return true;
+        if (schema.type !== "schema" && schema.type !== "loro-map") {
+            return walk(getChildSchema(schema));
+        }
+        const catchall =
+            "catchallType" in schema
+                ? (schema.catchallType as SchemaType)
+                : undefined;
+        return Object.values(schema.definition).some(walk) || walk(catchall);
+    };
+    return walk(schema);
+}

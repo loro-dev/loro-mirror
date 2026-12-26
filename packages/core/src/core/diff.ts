@@ -1,7 +1,6 @@
 import {
     type Container,
     type ContainerID,
-    type ContainerType,
     isContainer,
     type LoroDoc,
     type LoroList,
@@ -13,34 +12,33 @@ import { CID_KEY } from "../constants.js";
 import type { Change, ListChange } from "./changes.js";
 import { treeNodeDataId } from "./container-ids.js";
 import { readContainer } from "./doc-reader.js";
-import type { AssignedFields } from "./draft.js";
+import type { DraftUsage } from "./draft.js";
 import { planList } from "./list-plan.js";
-import { canHold, type Slot } from "./slot.js";
+import { canHold, getRootType, type Slot } from "./slot.js";
 import { planTree, type TreeNodeInput } from "./tree-plan.js";
 import {
-    containerIdToContainerType,
     deepEqual,
+    getCid,
     getOwn,
     getRootContainerByType,
     hasTransform,
     isObject,
-    valuesEqual,
 } from "./utils.js";
 
 type MapValue = Record<string, unknown>;
 
 /**
  * Find the changes that make the doc contain `next`, given that it contains `old`.
- * Fields that `assigned` lists are written even if they are the same in both.
+ * `updated` tells what an updater did with the draft of `old`, if there was one.
  */
 export function diffState(
     doc: LoroDoc,
     old: object,
     next: object,
     root: Slot,
-    assigned?: AssignedFields,
+    updated?: DraftUsage,
 ): Change[] {
-    const differ = new Differ(doc, assigned);
+    const differ = new Differ(doc, updated);
     differ.diffRoots(old as MapValue, next as MapValue, root);
     return differ.changes;
 }
@@ -67,7 +65,7 @@ class Differ {
 
     constructor(
         private readonly doc: LoroDoc,
-        private readonly assigned?: AssignedFields,
+        private readonly updated?: DraftUsage,
     ) {}
 
     /** Roots cannot be deleted, so one that `next` lacks is left alone. */
@@ -77,7 +75,7 @@ class Differ {
             if (value === undefined || value === old[key]) continue;
             if (root.isOutsideDoc(key)) continue;
             const slot = root.child(key);
-            const type = this.getRootType(key, value, slot);
+            const type = getRootType(this.doc, key, value, slot);
             if (!type || !canHold(type, value)) {
                 const isContent = Array.isArray(value) || isObject(value);
                 throw new Error(
@@ -107,22 +105,6 @@ class Differ {
     }
 
     /**
-     * Without a schema, the value alone does not tell whether a root is a list, a
-     * movable list or a tree, but the doc does if the root already exists.
-     */
-    private getRootType(
-        key: string,
-        value: unknown,
-        slot: Slot,
-    ): ContainerType | undefined {
-        const declared = slot.schema?.getContainerType();
-        if (declared) return declared;
-        const id = getOwn(this.doc.getShallowValue(), key);
-        if (id) return containerIdToContainerType(id as ContainerID);
-        return typeof value === "string" ? "Text" : slot.store(value).type;
-    }
-
-    /**
      * Compare the values of an entry of a map or list. Returns false if the entry has to
      * be replaced. Looking up its container is slow, so do that last.
      */
@@ -133,7 +115,7 @@ class Differ {
         getContainer: () => unknown,
     ): boolean {
         if (old === next) return true;
-        const isEqual = valuesEqual(slot.schema, old, next, "deep-equality");
+        const isEqual = slot.isEqual(old, next);
         // Equal maps may still differ in what the doc has of them.
         if (isEqual && !slot.hasMaps) return true;
         const isInside =
@@ -205,20 +187,72 @@ class Differ {
         }
 
         let map: LoroMap | undefined;
+        const set = (key: string, value: unknown) => {
+            const stored = slot.child(key).store(value);
+            this.changes.push({ kind: "set", container: id, key, stored });
+        };
         for (const key of Object.keys(next)) {
             if (!isKept(key) || slot.isOutsideDoc(key)) continue;
             const value = next[key];
             const child = slot.child(key);
+            const getContainer = () => {
+                map ??= this.doc.getContainerById(id) as LoroMap;
+                return map.get(key);
+            };
             if (Object.hasOwn(old, key) && isInDoc(key)) {
-                const isDone = this.diffEntry(old[key], value, child, () => {
-                    map ??= this.doc.getContainerById(id) as LoroMap;
-                    return map.get(key);
-                });
+                const before = old[key];
+                if (before === value) continue;
+                if (this.isEditedDefault(before, value) && !getContainer()) {
+                    const edited = this.getEditedFields(before, value, child);
+                    if (edited) set(key, edited);
+                    continue;
+                }
+                const isDone = this.diffEntry(
+                    before,
+                    value,
+                    child,
+                    getContainer,
+                );
                 if (isDone) continue;
             }
-            const stored = child.store(value);
-            this.changes.push({ kind: "set", container: id, key, stored });
+            set(key, value);
         }
+    }
+
+    /**
+     * Whether the updater edited a map in place that it saw, but that only exists as a
+     * default. If it assigned one instead, that is in `assigned`.
+     */
+    private isEditedDefault(
+        old: unknown,
+        next: unknown,
+    ): old is MapValue & { [CID_KEY]?: undefined } {
+        return isObject(old) && isObject(next) && !!this.updated?.seen.has(old);
+    }
+
+    /**
+     * What to create such a map with: only the fields that the updater touched, since a
+     * peer may set the others concurrently. Undefined if there are none.
+     */
+    private getEditedFields(
+        old: MapValue,
+        next: unknown,
+        slot: Slot,
+    ): MapValue | undefined {
+        const assignedKeys = this.updated?.assigned.get(old);
+        const result: MapValue = {};
+        for (const [key, value] of Object.entries(next as MapValue)) {
+            if (value === undefined || slot.isOutsideDoc(key)) continue;
+            const before = getOwn(old, key);
+            if (assignedKeys?.has(key)) result[key] = value;
+            else if (value === before) continue;
+            else if (this.isEditedDefault(before, value)) {
+                const child = slot.child(key);
+                const edited = this.getEditedFields(before, value, child);
+                if (edited) result[key] = edited;
+            } else result[key] = value;
+        }
+        return Object.keys(result).length > 0 ? result : undefined;
     }
 
     /**
@@ -235,7 +269,7 @@ class Differ {
         next: MapValue,
         slot: Slot,
     ): (key: string) => boolean {
-        const assignedKeys = this.assigned?.get(old);
+        const assignedKeys = this.updated?.assigned.get(old);
         // Rule out most maps without asking the doc.
         const isInitialized =
             CID_KEY in old &&
@@ -265,7 +299,7 @@ class Differ {
                     ? schema.idSelector
                     : undefined,
             isEqual: hasTransform(item.schema)
-                ? (a, b) => valuesEqual(item.schema, a, b, "deep-equality")
+                ? (a, b) => item.isEqual(a, b)
                 : undefined,
         });
         const store = (index: number) => ({
@@ -284,9 +318,9 @@ class Differ {
         for (const { oldIndex, newIndex } of plan.updates) {
             const before = old[oldIndex];
             const value = next[newIndex];
-            const id = isObject(before) && !item.isIgnored && before[CID_KEY];
+            const id = item.isIgnored ? undefined : getCid(before);
             if (id && isObject(value)) {
-                this.diffMap(id as ContainerID, before, value, item);
+                this.diffMap(id, before as MapValue, value, item);
                 continue;
             }
             const isDone = this.diffEntry(before, value, item, () =>

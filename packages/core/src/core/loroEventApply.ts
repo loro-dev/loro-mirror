@@ -32,20 +32,38 @@ export function applyEventBatchToState<T extends object>(
     batch: LoroEventBatch,
     root: Slot,
 ): T | undefined {
-    const events = batch.events.filter((event) => isShown(event, root));
+    const isShown = createFilter(doc, root);
+    const events = batch.events.filter(isShown);
     if (events.length === 0) return undefined;
     const applier = new EventApplier(doc, new StateEditor(state));
     for (const event of events) applier.apply(event, root.at(event.path));
     return applier.editor.state;
 }
 
-/** Whether the state shows the container that an event is about. */
-function isShown({ path, target }: LoroEvent, root: Slot): boolean {
-    if (path.some(isReservedKey) || root.at(path).isIgnored) return false;
-    if (path.length > 1) return true;
-    // There may be roots of other types with the same name.
-    const declared = root.at(path).schema?.getContainerType();
-    return !declared || declared === containerIdToContainerType(target);
+/** Tells whether the state shows the container that an event is about. */
+function createFilter(doc: LoroDoc, root: Slot) {
+    // There may be roots of other types with the same name. A path is the same for both.
+    const isShownRoot = (id: ContainerID, name: string | number) => {
+        const declared = root.child(name).schema?.getContainerType();
+        return !declared || declared === containerIdToContainerType(id);
+    };
+    const known = new Map<ContainerID, boolean>();
+    const isInShownRoot = (id: ContainerID, name: string | number): boolean => {
+        const cached = known.get(id);
+        if (cached !== undefined) return cached;
+        const parent = doc.getContainerById(id)?.parent();
+        const result = parent
+            ? isInShownRoot(parent.id, name)
+            : isShownRoot(id, name);
+        known.set(id, result);
+        return result;
+    };
+    return ({ path, target }: LoroEvent): boolean => {
+        if (path.some(isReservedKey) || root.at(path).isIgnored) return false;
+        return path.length > 1
+            ? isInShownRoot(target, path[0])
+            : isShownRoot(target, path[0]);
+    };
 }
 
 class EventApplier<T extends object> {
@@ -148,7 +166,7 @@ class EventApplier<T extends object> {
     private applyTree(nodes: StateNode[], { diff }: Diff<"tree">, slot: Slot) {
         const { editor } = this;
         const childrenOf = (id: string | undefined) =>
-            id === undefined ? nodes : editor.editNode(nodes, id)?.children;
+            id === undefined ? nodes : editor.editNode(nodes, id, "children");
         const take = (id: string, parent: string | undefined, at: number) => {
             const siblings = childrenOf(parent);
             const index =

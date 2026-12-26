@@ -55,3 +55,50 @@ describe("isEqual of a transform decides whether a new value is written", () => 
         expect(isWritten(strategy, value, day(2))).toBe(true);
     });
 });
+
+it("sees a change of values that have nothing to compare, wherever they are", () => {
+    const url = schema.String().transform<URL>({
+        decode: (text) => new URL(text),
+        encode: (value) => value.href,
+    });
+    const doc = new LoroDoc();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            map: schema.LoroMap({
+                links: schema.LoroList(url),
+                lists: schema.LoroList(schema.LoroList(url)),
+            }),
+        }),
+        checkStateConsistency: true,
+    });
+    for (const name of ["one", "two"]) {
+        const link = () => new URL(`https://example.org/${name}`);
+        mirror.setState({ map: { links: [link()], lists: [[link()]] } });
+        expect(doc.toJSON()).toEqual({
+            map: { links: [link().href], lists: [[link().href]] },
+        });
+    }
+});
+
+it("the consistency check compares what is stored", () => {
+    let isBroken = false;
+    const doc = new LoroDoc();
+    const mirror = new Mirror({
+        doc,
+        schema: schema({
+            map: schema.LoroMap({
+                link: schema.String().transform<URL>({
+                    decode: (text) => new URL(isBroken ? `${text}x` : text),
+                    encode: (value) => value.href,
+                }),
+            }),
+        }),
+    });
+    mirror.setState({ map: { link: new URL("https://example.org/") } });
+    mirror.checkStateConsistency();
+    isBroken = true;
+    expect(() => {
+        mirror.checkStateConsistency();
+    }).toThrow(/map\.link/);
+});

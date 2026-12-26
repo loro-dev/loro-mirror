@@ -4,7 +4,8 @@ import { getOwn, hasTransform, isObject } from "./utils.js";
 
 /**
  * Throw if a part of `value` that is not in `old` contains something Loro cannot
- * store. Ignore values are not stored, and encoders may accept anything.
+ * store. Encoders may accept anything, and Ignore values are not stored. (Items of a list
+ * are, but whoever ignores them does not care what is lost.)
  */
 export function assertStorable(
     value: unknown,

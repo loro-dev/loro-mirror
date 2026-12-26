@@ -178,7 +178,7 @@ The state shows these defaults for fields that the doc lacks, for example becaus
 - Loro cannot store functions, `Date`, `Map`, `Set`, or `undefined` in a list. `setState` throws and names the place, and nothing is written. `undefined` in a map means that the field is absent. Use a [transform](../../README.md#schema-definition) for dates.
 - Roots of a LoroDoc always exist. Removing an optional root, or setting it to `undefined` or `null`, empties it.
 - Validation covers what an update changes. A value that a peer wrote and that does not match the schema stays in the state, but does not make other updates fail.
-- The state never shares objects with the caller, so you can modify an object after passing it to `setState`.
+- You can modify an object after passing it to `setState`, since the state has its own copy. Two kinds of values are not copied, so treat them as immutable: those of a field with a `transform` and those of `schema.Ignore()`.
 - An updater must not be `async`. A return value that is not an object is ignored, so `(s) => s.list.push(item)` works.
 - `setState` is ignored with a warning when it is called while Mirror announces a change from the doc, that is, in a subscriber that receives `source: "LORO"`. Defer it with `queueMicrotask`.
 - If a subscriber throws, the others are still notified, and then `setState` throws that error. The update itself is done.

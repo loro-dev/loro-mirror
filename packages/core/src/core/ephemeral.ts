@@ -5,11 +5,11 @@ import {
     type LoroDoc,
     type LoroMap,
 } from "loro-crdt";
-import type { Change, MapSet } from "./changes.js";
+import type { Change, ListChange, MapSet } from "./changes.js";
 import { DebounceTimer } from "./debounce-timer.js";
-import type { Slot } from "./slot.js";
+import type { Slot, Stored } from "./slot.js";
 import { StateEditor } from "./state-editor.js";
-import { isObject } from "./utils.js";
+import { getCid, getOwn, hasTransform, isObject } from "./utils.js";
 
 /** Values by the key of the map in the doc that they cover. */
 type Patch = Record<string, unknown>;
@@ -175,6 +175,79 @@ export class EphemeralPatches {
             }
         }
         return editor.state;
+    }
+
+    /**
+     * `changes` without the values that only other peers gave to maps which are stored
+     * again, as those of a list are if they change their order. It is not up to this peer
+     * to write them to the doc. `covered` is the covered version of `base`.
+     */
+    uncover(
+        changes: readonly Change[],
+        covered: object,
+        base: object,
+    ): readonly Change[] {
+        /** For every map, what the state shows and what the doc has instead. */
+        const foreign = new Map<ContainerID, { shown: Patch; stored: Patch }>();
+        for (const [id, patch] of this.patches) {
+            const own = this.localValues.get(id);
+            const keys = Object.keys(patch).filter(
+                (key) => patch[key] !== getOwn(own, key),
+            );
+            const path = this.doc.getPathToContainer(id);
+            if (keys.length === 0 || !path) continue;
+            const pick = (state: object): Patch => {
+                const map = new StateEditor(state).get(path);
+                return Object.fromEntries(
+                    keys.map((key) => [key, getOwn(map, key)]),
+                );
+            };
+            foreign.set(id, { shown: pick(covered), stored: pick(base) });
+        }
+        if (foreign.size === 0) return changes;
+
+        const uncoverValue = (value: unknown, slot: Slot): unknown => {
+            if (slot.isIgnored || hasTransform(slot.schema)) return value;
+            if (Array.isArray(value)) {
+                return value.map((item, i) =>
+                    uncoverValue(item, slot.member(i)),
+                );
+            }
+            if (!isObject(value)) return value;
+            const id = getCid(value);
+            const patch = id && foreign.get(id);
+            const result: Patch = {};
+            for (const [key, child] of Object.entries(value)) {
+                const isForeign =
+                    patch &&
+                    Object.hasOwn(patch.shown, key) &&
+                    patch.shown[key] === child;
+                result[key] = isForeign
+                    ? patch.stored[key]
+                    : uncoverValue(child, slot.member(key));
+            }
+            return result;
+        };
+        const uncoverStored = (stored: Stored): Stored =>
+            stored.type
+                ? { ...stored, value: uncoverValue(stored.value, stored.slot) }
+                : stored;
+        const uncoverItems = (items: ListChange["insertions"]) =>
+            items.map(({ index, stored }) => ({
+                index,
+                stored: uncoverStored(stored),
+            }));
+        return changes.map((change) => {
+            if (change.kind === "set") {
+                return { ...change, stored: uncoverStored(change.stored) };
+            }
+            if (change.kind !== "list") return change;
+            return {
+                ...change,
+                insertions: uncoverItems(change.insertions),
+                replacements: uncoverItems(change.replacements),
+            };
+        });
     }
 
     /**

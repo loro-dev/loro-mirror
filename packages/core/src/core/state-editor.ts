@@ -46,9 +46,9 @@ export class StateEditor<T extends object> {
         });
         for (const key of path) {
             if (isNodeId(key, object)) {
-                const node = this.editNode(object as StateNode[], key);
-                if (!node) return undefined;
-                object = node.data;
+                const data = this.editNode(object as StateNode[], key, "data");
+                if (!data) return undefined;
+                object = data;
                 continue;
             }
             const parent = object as Obj;
@@ -86,29 +86,36 @@ export class StateEditor<T extends object> {
         return this.adopt(node);
     }
 
-    /** A node anywhere in the tree `nodes`, which must have been edited. */
-    editNode(nodes: StateNode[], id: string): StateNode | undefined {
+    /**
+     * The data or children, to be modified, of a node anywhere in the tree `nodes`, which
+     * must have been edited.
+     */
+    editNode<Part extends "data" | "children">(
+        nodes: StateNode[],
+        id: string,
+        part: Part,
+    ): StateNode[Part] | undefined {
         const ownedNodes = this.nodesOf(nodes);
-        const known = ownedNodes.get(id);
-        if (known) return known;
-        let siblings = nodes;
-        let node: StateNode | undefined;
-        for (const found of findNode(nodes, id) ?? []) {
-            const list = siblings;
-            const index = list.indexOf(found);
-            const current = this.own(found, (copy) => {
-                list[index] = copy;
+        const editPart = <P extends "data" | "children">(
+            node: StateNode,
+            part: P,
+        ) =>
+            this.own<StateNode[P]>(node[part], (copy) => {
+                node[part] = copy;
             });
-            this.own(current.data ?? {}, (copy) => {
-                current.data = copy;
-            });
-            siblings = this.own(current.children, (copy) => {
-                current.children = copy;
-            });
-            ownedNodes.set(found.id, current);
-            node = current;
+        let node = ownedNodes.get(id);
+        if (!node) {
+            let siblings = nodes;
+            for (const found of findNode(nodes, id) ?? []) {
+                if (node) siblings = editPart(node, "children");
+                const list = siblings;
+                node = this.own(found, (copy) => {
+                    list[list.indexOf(found)] = copy;
+                });
+                ownedNodes.set(found.id, node);
+            }
         }
-        return node;
+        return node && editPart(node, part);
     }
 
     private nodesOf(nodes: StateNode[]): Map<string, StateNode> {

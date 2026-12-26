@@ -102,3 +102,20 @@ describe("values in the doc that do not match the schema", () => {
         expect(set({ items: [{ id: 8, at }] })).toThrow("id: Value must be");
     });
 });
+
+it("a plain object of a peer does not pass for the container that its $cid names", () => {
+    const doc = new LoroDoc();
+    const source = doc.getMap("source");
+    source.set("name", "A");
+    doc.getList("rows").push({ name: "copy", $cid: source.id });
+    doc.commit();
+    const mirror = new Mirror({ doc });
+    mirror.setState((s) => {
+        (s as { rows: { name: string }[] }).rows[0].name = "edited";
+    });
+    expect(doc.toJSON()).toMatchObject({
+        rows: [{ name: "edited" }],
+        source: { name: "A" },
+    });
+    mirror.checkStateConsistency();
+});

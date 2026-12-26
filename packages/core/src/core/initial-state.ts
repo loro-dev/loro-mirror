@@ -1,5 +1,5 @@
-import type { ContainerID, ContainerType, LoroDoc, LoroMap } from "loro-crdt";
-import { canHold, type Slot } from "./slot.js";
+import type { ContainerID, LoroDoc, LoroMap } from "loro-crdt";
+import { getRootType, type Slot } from "./slot.js";
 import {
     deepEqual,
     getOwn,
@@ -17,8 +17,7 @@ export function ensureRoots(doc: LoroDoc, root: Slot, initial: InitialState) {
     for (const [key, value] of Object.entries(initial)) {
         const { schema } = root.child(key);
         if (schema?.type === "ignore") continue;
-        const type =
-            schema?.getContainerType() ?? inferRootType(root.child(key), value);
+        const type = getRootType(doc, key, value, root.child(key));
         if (type) {
             getRootContainerByType(doc, key, type);
             continue;
@@ -32,13 +31,6 @@ export function ensureRoots(doc: LoroDoc, root: Slot, initial: InitialState) {
             `initialState["${key}"] is a primitive (${detail}), but LoroDoc only supports container types (Map, List, MovableList, Text, Tree) at the root. Wrap it under a root LoroMap (e.g. a "meta" map).`,
         );
     }
-}
-
-function inferRootType(slot: Slot, value: unknown): ContainerType | undefined {
-    // Roots can only be containers, so a string can only be a text.
-    if (canHold("Text", value)) return "Text";
-    const isContent = Array.isArray(value) || isObject(value);
-    return isContent ? slot.store(value).type : undefined;
 }
 
 /** `initialState` only gives roots a shape. Most likely more was meant. */

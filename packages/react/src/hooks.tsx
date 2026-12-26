@@ -219,20 +219,20 @@ export function useLoroValue<S extends SchemaType, R>(
             ? last.value
             : selector(state);
 
-    // This has to run before the next effect, which compares with it.
+    // Render again if the store does not have what is shown any more.
+    const check = useCallback(() => {
+        const shown = committed.current;
+        const next = store.getState();
+        if (!shown || shown.store !== store || shown.state === next) return;
+        if (!Object.is(shown.selector(next), shown.value)) rerender();
+    }, [store]);
     useEffect(() => {
         committed.current = { store, selector, state, value };
-    });
-    useEffect(() => {
-        const check = () => {
-            const shown = committed.current;
-            const next = store.getState();
-            if (!shown || shown.store !== store || shown.state === next) return;
-            if (!Object.is(shown.selector(next), shown.value)) rerender();
-        };
+        // The store may have changed since rendering, while `check` still compared with
+        // the previous selector, or there was no subscription yet.
         check();
-        return store.subscribe(check);
-    }, [store]);
+    });
+    useEffect(() => store.subscribe(check), [store, check]);
 
     return value;
 }

@@ -16,6 +16,7 @@ import {
     SchemaType,
 } from "./types.js";
 import { applyDecode, getTransform } from "../core/utils.js";
+import { schemaContains } from "./resolver.js";
 import {
     NO_PREVIOUS,
     validate,
@@ -69,33 +70,7 @@ export function isRootSchemaType<T extends Record<string, RootFieldSchemaType>>(
 export function schemaContainsIgnoreField(
     schema: SchemaType | undefined,
 ): boolean {
-    const visited = new Set<SchemaType>();
-    const walk = (s: SchemaType | undefined): boolean => {
-        if (!s || visited.has(s)) return false;
-        visited.add(s);
-        if (s.type === "ignore") return true;
-        switch (s.type) {
-            case "schema":
-            case "loro-map": {
-                const record = s as {
-                    definition: Record<string, SchemaType>;
-                    catchallType?: SchemaType;
-                };
-                return (
-                    Object.values(record.definition).some(walk) ||
-                    walk(record.catchallType)
-                );
-            }
-            case "loro-list":
-            case "loro-movable-list":
-                return walk(s.itemSchema);
-            case "loro-tree":
-                return walk(s.nodeSchema);
-            default:
-                return false;
-        }
-    };
-    return walk(schema);
+    return schemaContains(schema, ({ type }) => type === "ignore");
 }
 
 /**

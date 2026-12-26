@@ -1,8 +1,7 @@
 import { Immer, isDraft, original, setAutoFreeze } from "immer";
-import type { ContainerID, LoroDoc, LoroMap } from "loro-crdt";
-import { CID_KEY } from "../constants.js";
+import type { LoroDoc, LoroMap } from "loro-crdt";
 import type { Slot } from "./slot.js";
-import { isObject } from "./utils.js";
+import { getCid, isObject } from "./utils.js";
 
 // Mirror itself accepts frozen values and does not need this. It stays because it is
 // observable: the host application's own `produce` would start to freeze its results,
@@ -18,17 +17,22 @@ setAutoFreeze(false);
 const immer = new Immer({ autoFreeze: false, useStrictShallowCopy: true });
 
 /**
- * Fields that an updater assigned although the doc lacks them, by the map of the
- * old state that they belong to. That map shows a default for them.
+ * What an updater did with maps of the old state for which that alone does not tell what
+ * to store. The maps are given as the objects that the old state has for them.
  */
-export type AssignedFields = ReadonlyMap<object, ReadonlySet<string>>;
+export type DraftUsage = {
+    /** Fields that show a default, since the doc lacks them, and were assigned. */
+    readonly assigned: ReadonlyMap<object, ReadonlySet<string>>;
+    /** Maps that only exist as a default themselves, and may have been edited in place. */
+    readonly seen: ReadonlySet<object>;
+};
 
 /**
  * Run an updater of `setState` on `state`, which is not modified. `root` is the slot of
  * the state, and `doc` must be at the version of it.
  *
  * Immer takes it for no change if a field is assigned the default that it already shows.
- * But such a field is not in the doc yet, and the caller wants it to be, so `assigned`
+ * But such a field is not in the doc yet, and the caller wants it to be, so `usage`
  * tells which ones there are.
  */
 export function runUpdater<T extends object>(
@@ -36,14 +40,15 @@ export function runUpdater<T extends object>(
     updater: (draft: T) => unknown,
     root: Slot,
     doc: LoroDoc,
-): { next: T; assigned: AssignedFields } {
+): { next: T; usage: DraftUsage } {
     const session: Session = {
         doc,
         assigned: new Map(),
+        seen: new Set(),
         wrappers: new WeakMap(),
     };
     const next = immer.produce(state, (draft: unknown) => {
-        const wrapper = wrap(draft, root, session, undefined, "") as T;
+        const wrapper = wrap(draft, root, session) as T;
         const result = unwrapDraft(updater(wrapper));
         if (isPromiseLike(result)) {
             // It goes on with a draft that is revoked by then.
@@ -54,9 +59,10 @@ export function runUpdater<T extends object>(
         }
         // Anything else is the value of an expression, such as the new length in
         // `s => s.list.push(item)`.
-        if (isObject(result) && result !== draft) return result;
+        // Copy an object of the caller, who may modify it later.
+        if (isObject(result) && result !== draft) return { ...result };
     });
-    return { next, assigned: session.assigned };
+    return { next, usage: session };
 }
 
 /** The draft that a wrapper stands for, or any other value as it is. */
@@ -68,6 +74,7 @@ function unwrapDraft(value: unknown): unknown {
 type Session = {
     doc: LoroDoc;
     assigned: Map<object, Set<string>>;
+    seen: Set<object>;
     wrappers: WeakMap<object, object>;
 };
 
@@ -75,24 +82,20 @@ type Session = {
 const DRAFT = Symbol("draft");
 const CHANGED = Symbol("changed");
 
-function wrap(
-    value: unknown,
-    slot: Slot,
-    session: Session,
-    parent: Wrapper | undefined,
-    key: string,
-): unknown {
+function wrap(value: unknown, slot: Slot, session: Session): unknown {
     if (!isObjectValue(value) || !slot.hasMaps) return value;
     const known = session.wrappers.get(value);
     if (known) return known;
     // Only drafts can be edited in place. What the updater created itself is new,
     // so all of its fields are stored anyway.
     if (!isDraft(value) || unwrapDraft(value) !== value) return value;
+    const base: unknown = original(value);
+    if (isObject(base) && !getCid(base)) session.seen.add(base);
     // As Immer does, use a plain object or array as target, because a proxy must
     // not contradict fixed properties of its target.
     const wrapper = new Proxy<object>(
         Array.isArray(value) ? [] : {},
-        new Wrapper(value, slot, session, parent, key),
+        new Wrapper(value, slot, session),
     );
     session.wrappers.set(value, wrapper);
     return wrapper;
@@ -106,9 +109,6 @@ class Wrapper implements ProxyHandler<object> {
         private readonly draft: object,
         private readonly slot: Slot,
         private readonly session: Session,
-        private readonly parent: Wrapper | undefined,
-        /** Where the parent has this. */
-        private readonly key: string,
     ) {}
 
     get(_: object, key: PropertyKey, receiver: unknown): unknown {
@@ -182,7 +182,7 @@ class Wrapper implements ProxyHandler<object> {
     private wrapChild(key: string, value: unknown): unknown {
         // Most values are primitives, so check that first.
         return isObjectValue(value)
-            ? wrap(value, this.slot.member(key), this.session, this, key)
+            ? wrap(value, this.slot.member(key), this.session)
             : value;
     }
 
@@ -252,18 +252,16 @@ class Wrapper implements ProxyHandler<object> {
 
     /** Returns whether the doc lacks the field, so that it has to be written. */
     private markAssigned(key: string): boolean {
-        const base = original(this.draft) as { [CID_KEY]?: ContainerID };
+        const base = original(this.draft) as object;
         if (!Object.hasOwn(base, key)) return false;
         if (this.slot.getDefault(key) === undefined) return false;
-        const id = base[CID_KEY];
+        const id = getCid(base);
         const { doc, assigned } = this.session;
         const map = id && (doc.getContainerById(id) as LoroMap | undefined);
         if (map && map.get(key) !== undefined) return false;
         const keys = assigned.get(base);
         if (keys) keys.add(key);
         else assigned.set(base, new Set([key]));
-        // The map itself only exists as a default.
-        if (!map) this.parent?.markAssigned(this.key);
         return true;
     }
 }
